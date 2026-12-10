@@ -1,0 +1,235 @@
+import { describe, expect, it } from "vitest";
+import type { TokenUsage } from "../src/types.js";
+import { fmtTokens, NONE } from "../src/ui/theme.js";
+import {
+  addTokens,
+  agentBreakdown,
+  breakdownTable,
+  runTokensCell,
+  tokenSummary,
+  tokensFromUsage,
+  tokensIn,
+  tokensOut,
+  tokensTotal,
+} from "../src/usage.js";
+
+const tok = (
+  inputTokens: number,
+  outputTokens: number,
+  cacheCreationTokens = 0,
+  cacheReadTokens = 0,
+): TokenUsage => ({ inputTokens, outputTokens, cacheCreationTokens, cacheReadTokens });
+
+const ZEROS = tok(0, 0, 0, 0);
+
+const ev = (type: string, agent?: string, data?: unknown) =>
+  JSON.stringify({
+    ts: "2026-01-01T00:00:00.000Z",
+    runId: "r1",
+    type,
+    ...(agent === undefined ? {} : { agent }),
+    ...(data === undefined ? {} : { data }),
+  });
+
+const fixture = () =>
+  [
+    ev("run_start"),
+    ev("phase_start"),
+    ev("agent_end", "planner", { tokens: tok(100, 50), costUsd: 0.5 }),
+    ev("agent_start", "builder"),
+    ev("agent_end", "builder", { tokens: tok(200, 80), costUsd: 1.25 }),
+    ev("agent_end", "builder", { tokens: tok(300, 20), costUsd: 0.75 }),
+  ].join("\n");
+
+describe("fmtTokens (AC-13)", () => {
+  it.each([
+    [950, "950"],
+    [1000, "1.0k"],
+    [45249, "45.2k"],
+    [1250000, "1.3M"],
+    [1234567, "1.2M"],
+    [0, "0"],
+  ])("AC-13: fmtTokens(%d) = %s", (n, expected) => {
+    expect(fmtTokens(n)).toBe(expected);
+  });
+
+  it("AC-13: NONE is an em dash", () => {
+    expect(NONE).toBe("—");
+  });
+});
+
+describe("tokensFromUsage (FR-1)", () => {
+  it("FR-1: maps SDK usage fields to TokenUsage", () => {
+    expect(
+      tokensFromUsage({
+        input_tokens: 100,
+        output_tokens: 50,
+        cache_creation_input_tokens: 20,
+        cache_read_input_tokens: 30,
+      }),
+    ).toEqual(tok(100, 50, 20, 30));
+  });
+
+  it.each([[undefined], [null], [{}]])("FR-1: %j gives zeros", (u) => {
+    expect(tokensFromUsage(u)).toEqual(ZEROS);
+  });
+
+  it("FR-1: non-number values count as zero", () => {
+    expect(
+      tokensFromUsage({
+        input_tokens: "5",
+        output_tokens: null,
+        cache_creation_input_tokens: 7,
+        cache_read_input_tokens: {},
+      }),
+    ).toEqual(tok(0, 0, 7, 0));
+  });
+});
+
+describe("addTokens", () => {
+  it("AC-3: sums field-wise", () => {
+    expect(addTokens(tok(100, 50, 20, 30), tok(10, 5, 0, 0))).toEqual(tok(110, 55, 20, 30));
+  });
+
+  it("treats undefined on either side as zero", () => {
+    const a = tok(1, 2, 3, 4);
+    expect(addTokens(undefined, a)).toEqual(a);
+    expect(addTokens(a, undefined)).toEqual(a);
+    expect(addTokens()).toEqual(ZEROS);
+  });
+
+  it("does not mutate its inputs", () => {
+    const a = tok(1, 2, 3, 4);
+    const b = tok(10, 20, 30, 40);
+    addTokens(a, b);
+    expect(a).toEqual(tok(1, 2, 3, 4));
+    expect(b).toEqual(tok(10, 20, 30, 40));
+  });
+});
+
+describe("tokensIn / tokensOut / tokensTotal", () => {
+  const t = tok(100, 50, 20, 30);
+
+  it("tokensIn = input + cache creation + cache read", () => {
+    expect(tokensIn(t)).toBe(150);
+  });
+
+  it("tokensOut = output", () => {
+    expect(tokensOut(t)).toBe(50);
+  });
+
+  it("tokensTotal = in + out", () => {
+    expect(tokensTotal(t)).toBe(200);
+  });
+
+  it.each([[undefined], [null], ["x"], [42]])("return 0 for non-object %j", (v) => {
+    expect(tokensIn(v)).toBe(0);
+    expect(tokensOut(v)).toBe(0);
+    expect(tokensTotal(v)).toBe(0);
+  });
+
+  it("treat non-number fields as 0", () => {
+    const bad = {
+      inputTokens: "9",
+      outputTokens: 5,
+      cacheCreationTokens: null,
+      cacheReadTokens: 2,
+    };
+    expect(tokensIn(bad)).toBe(2);
+    expect(tokensOut(bad)).toBe(5);
+    expect(tokensTotal(bad)).toBe(7);
+  });
+});
+
+describe("agentBreakdown", () => {
+  it("AC-9: aggregates per agent in order of first agent_end, with total", () => {
+    const b = agentBreakdown(fixture());
+    expect(b.rows).toHaveLength(2);
+    expect(b.rows[0]).toMatchObject({ agent: "planner", runs: 1, tokensIn: 100, tokensOut: 50 });
+    expect(b.rows[0]?.costUsd).toBeCloseTo(0.5);
+    expect(b.rows[1]).toMatchObject({ agent: "builder", runs: 2, tokensIn: 500, tokensOut: 100 });
+    expect(b.rows[1]?.costUsd).toBeCloseTo(2);
+    expect(b.total).toMatchObject({ agent: "total", runs: 3, tokensIn: 600, tokensOut: 150 });
+    expect(b.total.costUsd).toBeCloseTo(2.5);
+    expect(b.skipped).toBe(0);
+  });
+
+  it("AC-9: blank lines and agent-less non-agent_end events are not skipped", () => {
+    const b = agentBreakdown(`\n${fixture()}\n\n`);
+    expect(b.skipped).toBe(0);
+    expect(b.total.runs).toBe(3);
+  });
+
+  it("AC-11: agent_end without tokens keeps cost and zero tokens", () => {
+    const b = agentBreakdown(ev("agent_end", "planner", { costUsd: 0.4 }));
+    expect(b.rows).toHaveLength(1);
+    expect(b.rows[0]).toMatchObject({ agent: "planner", runs: 1, tokensIn: 0, tokensOut: 0 });
+    expect(b.rows[0]?.costUsd).toBeCloseTo(0.4);
+    expect(b.skipped).toBe(0);
+  });
+
+  it("AC-11: missing costUsd counts as 0", () => {
+    const b = agentBreakdown(ev("agent_end", "planner", { tokens: tok(10, 5) }));
+    expect(b.rows[0]).toMatchObject({ runs: 1, tokensIn: 10, tokensOut: 5, costUsd: 0 });
+  });
+
+  it("AC-12: malformed lines and agent-less agent_end are skipped; valid lines still count", () => {
+    const jsonl = [
+      "not json",
+      "42",
+      '{"foo":1}',
+      ev("agent_end", undefined, { tokens: tok(1, 1), costUsd: 1 }),
+      ev("agent_end", "planner", { tokens: tok(100, 50), costUsd: 0.5 }),
+    ].join("\n");
+    const b = agentBreakdown(jsonl);
+    expect(b.skipped).toBe(4);
+    expect(b.rows).toHaveLength(1);
+    expect(b.rows[0]).toMatchObject({ agent: "planner", runs: 1, tokensIn: 100, tokensOut: 50 });
+    expect(b.total.runs).toBe(1);
+  });
+
+  it("AC-12: empty input gives no rows and nothing skipped", () => {
+    const b = agentBreakdown("");
+    expect(b.rows).toEqual([]);
+    expect(b.total.runs).toBe(0);
+    expect(b.skipped).toBe(0);
+  });
+});
+
+describe("breakdownTable", () => {
+  it("AC-9: header, one row per agent, then total", () => {
+    expect(breakdownTable(agentBreakdown(fixture()))).toEqual([
+      ["agent", "runs", "tokens in", "tokens out", "cost"],
+      ["planner", "1", "100", "50", "$0.50"],
+      ["builder", "2", "500", "100", "$2.00"],
+      ["total", "3", "600", "150", "$2.50"],
+    ]);
+  });
+
+  it("uses fmtTokens for token cells", () => {
+    const table = breakdownTable(
+      agentBreakdown(ev("agent_end", "planner", { tokens: tok(45249, 1000), costUsd: 1 })),
+    );
+    expect(table[1]).toEqual(["planner", "1", "45.2k", "1.0k", "$1.00"]);
+  });
+});
+
+describe("runTokensCell", () => {
+  it("AC-8: undefined shows the placeholder", () => {
+    expect(runTokensCell(undefined)).toBe("—");
+  });
+
+  it("AC-8: shows compact total tokens", () => {
+    expect(runTokensCell(tok(1000000, 234567))).toBe("1.2M");
+  });
+});
+
+describe("tokenSummary", () => {
+  it("AC-10: undefined shows the placeholder", () => {
+    expect(tokenSummary(undefined)).toBe("—");
+  });
+
+  it("AC-10: shows total with in/out split", () => {
+    expect(tokenSummary(tok(30000, 5100, 5000, 5100))).toBe("45.2k (in 40.1k / out 5.1k)");
+  });
+});

@@ -66,12 +66,13 @@ export interface AgentResult<T = unknown> {
   text: string;          // final result text
   sessionId?: string;
   costUsd: number;
+  tokens?: TokenUsage;   // always set by runAgent (zeros if the SDK reported no usage); optional in the type so test fakes compile
   error?: string;        // result subtype or exception message
 }
 export type RunAgent = <T = unknown>(o: RunAgentOptions) => Promise<AgentResult<T>>;
 export const runAgent: RunAgent;
 ```
-Behaviour: one top-level `query()` per call. `systemPrompt: { type: "preset", preset: "claude_code", append: agent.prompt }`, `settingSources: ["project"]`, `cwd`, `model`, `maxTurns`, `maxBudgetUsd: agent.budgetUsd`, `tools` = agent.tools (+ "AskUserQuestion" only if interactive), `allowedTools` = agent.tools (excluding AskUserQuestion). `canUseTool`: AskUserQuestion → `io.ask(input.questions)` → `{behavior:"allow", updatedInput:{questions, answers}}`; tool in agent.tools → allow; anything else → deny + emit log. Emits `agent_start` (with sessionId), `agent_text` (assistant text, truncated to 300 chars), `tool_use` ({tool, summary}: file_path / command / pattern, truncated), `agent_end` ({ok, costUsd, error}). Never throws: exceptions become `{ok:false, error}`.
+Behaviour: one top-level `query()` per call. `systemPrompt: { type: "preset", preset: "claude_code", append: agent.prompt }`, `settingSources: ["project"]`, `cwd`, `model`, `maxTurns`, `maxBudgetUsd: agent.budgetUsd`, `tools` = agent.tools (+ "AskUserQuestion" only if interactive), `allowedTools` = agent.tools (excluding AskUserQuestion). `canUseTool`: AskUserQuestion → `io.ask(input.questions)` → `{behavior:"allow", updatedInput:{questions, answers}}`; tool in agent.tools → allow; anything else → deny + emit log. Emits `agent_start` (with sessionId), `agent_text` (assistant text, truncated to 300 chars), `tool_use` ({tool, summary}: file_path / command / pattern, truncated), `agent_end` ({ok, costUsd, tokens, error?, role?}). Never throws: exceptions become `{ok:false, error}`.
 
 ## src/engine.ts (engine)
 ```ts
@@ -98,6 +99,22 @@ export function createIO(opts: {
 export function startGui(opts: { repoRoot: string; port: number }):
   Promise<{ url: string; close(): void }>;        // local http server: static page + SSE tail of the latest (or ?run=<id>) events.jsonl
 ```
+
+## Token usage
+```ts
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheCreationTokens: number;
+  cacheReadTokens: number;
+}
+```
+- `agent_end.data` = `{ ok, costUsd, tokens: TokenUsage, error?, role? }`.
+- `RunState.tokens?: TokenUsage`: absent in runs created before this change (shown as `—`). Running totals are summed by the engine and persisted (`saveState`) after every agent.
+- `run_start` on resume carries `data.costUsd` and `data.tokens` (from state) so the dashboard starts from the saved totals.
+- Definitions: tokens in = `inputTokens + cacheCreationTokens + cacheReadTokens`; tokens out = `outputTokens`; total = in + out.
+- `factory status` has a `tokens` column (total). `factory status <id>` also prints a per-agent breakdown (agent, runs, tokens in, tokens out, cost) read from `events.jsonl`, with a total row. Lines that are not valid JSON events, and `agent_end` events with no agent, are skipped; if any were skipped it prints `warning: skipped N malformed line(s) in events.jsonl` to stderr.
+- All token math and table formatting live in `src/usage.ts`.
 
 ## Run layout
 ```

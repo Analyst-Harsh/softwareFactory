@@ -19,6 +19,14 @@ export const sym = {
 
 export const fmtCost = (usd: number) => `$${usd.toFixed(2)}`;
 
+export function fmtTokens(n: number): string {
+  if (n < 1e3) return String(n);
+  if (n < 1e6) return `${(n / 1e3).toFixed(1)}k`;
+  return `${(n / 1e6).toFixed(1)}M`;
+}
+
+export const NONE = "—";
+
 export function fmtElapsed(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));
   const mm = String(Math.floor(s / 60) % 60).padStart(2, "0");

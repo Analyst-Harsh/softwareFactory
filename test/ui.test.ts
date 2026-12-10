@@ -5,7 +5,15 @@ import { afterAll, describe, expect, it } from "vitest";
 import type { FactoryEvent, Question } from "../src/types.js";
 import { AnswersIO } from "../src/ui/AnswersIO.js";
 import { startGui } from "../src/ui/gui.js";
-import { initialState, LOG_CAP, reduce, visibleAgents } from "../src/ui/model.js";
+import {
+  agentStats,
+  describe as describeEvent,
+  headerStats,
+  initialState,
+  LOG_CAP,
+  reduce,
+  visibleAgents,
+} from "../src/ui/model.js";
 
 const ev = (type: FactoryEvent["type"], extra: Partial<FactoryEvent> = {}): FactoryEvent => ({
   ts: new Date().toISOString(),
@@ -74,6 +82,89 @@ describe("dashboard reducer", () => {
     expect(s.log.length).toBe(LOG_CAP);
     expect(s.log.at(-1)?.text).toBe(`m${LOG_CAP + 49}`);
     expect(reduce(s, { type: "pause" }).pausing).toBe(true);
+  });
+});
+
+describe("dashboard tokens", () => {
+  const tok = (i: number, o: number, cc = 0, cr = 0) => ({
+    inputTokens: i,
+    outputTokens: o,
+    cacheCreationTokens: cc,
+    cacheReadTokens: cr,
+  });
+  const init = () => initialState({ title: "t", phases: [] });
+  const end = (agent: string, costUsd: number, tokens?: unknown, ok = true) =>
+    ev("agent_end", { agent, data: { ok, costUsd, ...(tokens === undefined ? {} : { tokens }) } });
+
+  it("AC-5: header totals sum tokens and cost across agents", () => {
+    let s = init();
+    s = reduce(s, end("a", 0.4, tok(10000, 5000)));
+    s = reduce(s, end("b", 0.53, tok(20000, 2000, 1200, 0)));
+    s = reduce(s, end("c", 0.3, tok(3000, 1000, 2000, 1000)));
+    expect(s.totalTokens).toBe(45200);
+    expect(headerStats(s)).toEqual({ cost: "$1.23", tokens: "45.2k tok" });
+  });
+
+  it("AC-6: per-agent tokens accumulate over multiple runs of the same agent", () => {
+    let s = init();
+    s = reduce(s, end("builder", 0.2, tok(6000, 2000)));
+    s = reduce(s, end("builder", 0.22, tok(3000, 800, 500, 0)));
+    expect(s.agents.builder.tokens).toBe(12300);
+    expect(agentStats(s.agents.builder)).toBe("12.3k tok $0.42");
+  });
+
+  it("agentStats edge cases: empty, cost only, tokens only", () => {
+    let s = reduce(init(), ev("agent_start", { agent: "x", data: { role: "r" } }));
+    expect(s.agents.x.tokens).toBe(0);
+    expect(agentStats(s.agents.x)).toBe("");
+    const costOnly = reduce(s, end("x", 0.1));
+    expect(agentStats(costOnly.agents.x)).toBe("$0.10");
+    s = reduce(init(), ev("agent_start", { agent: "y", data: { role: "r" } }));
+    s = reduce(s, end("y", 0, tok(800, 200)));
+    expect(agentStats(s.agents.y)).toBe("1.0k tok");
+  });
+
+  it("missing or invalid data.tokens counts as 0", () => {
+    let s = init();
+    s = reduce(s, end("a", 0.1));
+    s = reduce(s, end("a", 0.1, "garbage"));
+    s = reduce(s, end("a", 0.1, null));
+    s = reduce(s, end("a", 0.1, { inputTokens: "x" }));
+    expect(s.totalTokens).toBe(0);
+    expect(s.agents.a.tokens).toBe(0);
+    expect(s.totalCost).toBeCloseTo(0.4);
+  });
+
+  it("FR-7: run_start seeds totals when resumed; absent fields leave 0", () => {
+    let s = reduce(
+      init(),
+      ev("run_start", { data: { resumed: true, costUsd: 1, tokens: tok(800, 200) } }),
+    );
+    expect(s.totalCost).toBe(1);
+    expect(s.totalTokens).toBe(1000);
+    s = reduce(s, end("a", 0.5, tok(400, 100)));
+    expect(headerStats(s)).toEqual({ cost: "$1.50", tokens: "1.5k tok" });
+
+    const plain = reduce(init(), ev("run_start"));
+    expect(plain.totalCost).toBe(0);
+    expect(plain.totalTokens).toBe(0);
+  });
+
+  it("AC-7: describe() shows tokens and cost on agent_end", () => {
+    expect(
+      describeEvent(
+        ev("agent_end", {
+          agent: "a",
+          data: { ok: true, costUsd: 0.42, tokens: tok(10000, 2300) },
+        }),
+      ),
+    ).toEqual(["done", "12.3k tok $0.42"]);
+    expect(
+      describeEvent(ev("agent_end", { agent: "a", data: { ok: false, error: "boom" } })),
+    ).toEqual(["failed", "boom"]);
+    expect(
+      describeEvent(ev("agent_end", { agent: "a", data: { ok: true, costUsd: 0.42 } })),
+    ).toEqual(["done", "$0.42"]);
   });
 });
 

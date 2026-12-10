@@ -26,6 +26,7 @@ import type {
   Task,
   Verdict,
 } from "./types.js";
+import { addTokens, ZERO_TOKENS } from "./usage.js";
 
 export interface EngineDeps {
   runAgent: RunAgent;
@@ -83,6 +84,7 @@ export async function startRun(
     sessions: {},
     artifacts: {},
     costUsd: 0,
+    tokens: { ...ZERO_TOKENS },
     commands: { ...wf.commands },
     gateDetails: {},
   };
@@ -100,7 +102,12 @@ export async function resumeRun(state: RunState, deps: EngineDeps): Promise<RunS
   st.saveState(state);
   emitRaw(state, deps.io, {
     type: "run_start",
-    data: { resumed: true, phaseIndex: state.phaseIndex },
+    data: {
+      resumed: true,
+      phaseIndex: state.phaseIndex,
+      costUsd: state.costUsd,
+      tokens: state.tokens,
+    },
   });
   return execute(state, deps);
 }
@@ -152,6 +159,7 @@ async function call<T>(
   });
   const { state } = ctx;
   state.costUsd += res.costUsd ?? 0;
+  state.tokens = addTokens(state.tokens, res.tokens);
   if (sessionKey && res.sessionId) state.sessions[sessionKey] = res.sessionId;
   save(ctx);
   if (state.costUsd >= ctx.wf.budgetUsd) {

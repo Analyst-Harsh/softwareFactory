@@ -7,9 +7,10 @@ import { loadAgents, loadWorkflow } from "./config.js";
 import { resumeRun, startRun } from "./engine.js";
 import { repoRootOf } from "./git.js";
 import { initProject } from "./init.js";
-import { listRuns, loadState } from "./state.js";
+import { listRuns, loadState, readEvents } from "./state.js";
 import type { HumanIO, RunState } from "./types.js";
 import { createIO, type IOMode, startGui } from "./ui/index.js";
+import { agentBreakdown, breakdownTable, runTokensCell, tokenSummary } from "./usage.js";
 
 interface IOFlags {
   plain?: boolean;
@@ -41,6 +42,14 @@ function makeIO(
 
 const money = (n: number) => `$${n.toFixed(2)}`;
 
+function printTable(rows: string[][]): void {
+  const widths = rows[0].map((_, i) => Math.max(...rows.map((r) => r[i].length)));
+  rows.forEach((r, n) => {
+    const line = r.map((c, i) => c.padEnd(widths[i])).join("  ");
+    console.log(n === 0 ? chalk.bold(line) : line);
+  });
+}
+
 function summary(s: RunState): void {
   const color =
     s.status === "done" ? chalk.green : s.status === "failed" ? chalk.red : chalk.yellow;
@@ -51,6 +60,7 @@ function summary(s: RunState): void {
   console.log(`  worktree: ${s.worktree}`);
   console.log(`  review:   git diff ${s.baseRef.slice(0, 12)}...${s.branch}`);
   console.log(`  cost:     ${money(s.costUsd)}`);
+  console.log(`  tokens:   ${tokenSummary(s.tokens)}`);
   if (s.status === "paused") console.log(chalk.dim(`  continue with: factory resume ${s.id}`));
   if (s.status === "failed") process.exitCode = 1;
 }
@@ -138,23 +148,28 @@ program
       }
     };
     const rows = [
-      ["id", "workflow", "status", "phase", "cost", "note", "branch", "worktree"],
+      ["id", "workflow", "status", "phase", "cost", "tokens", "note", "branch", "worktree"],
       ...runs.map((r) => [
         r.id,
         r.workflow,
         r.status,
         phase(r),
         money(r.costUsd),
+        runTokensCell(r.tokens),
         r.note ?? "",
         r.branch,
         r.worktree,
       ]),
     ];
-    const widths = rows[0].map((_, i) => Math.max(...rows.map((r) => r[i].length)));
-    rows.forEach((r, n) => {
-      const line = r.map((c, i) => c.padEnd(widths[i])).join("  ");
-      console.log(n === 0 ? chalk.bold(line) : line);
-    });
+    printTable(rows);
+    if (id) {
+      console.log();
+      const b = agentBreakdown(readEvents(root, id));
+      if (b.skipped > 0)
+        console.error(`warning: skipped ${b.skipped} malformed line(s) in events.jsonl`);
+      if (b.rows.length === 0) console.log(`No agent events recorded for run ${id}.`);
+      else printTable(breakdownTable(b));
+    }
   });
 
 program

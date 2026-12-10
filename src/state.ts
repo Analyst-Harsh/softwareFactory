@@ -59,6 +59,11 @@ export function loadState(repoRoot: string, id: string): RunState {
   return JSON.parse(readFileSync(join(runDir(repoRoot, id), "state.json"), "utf8")) as RunState;
 }
 
+export function readEvents(repoRoot: string, id: string): string {
+  const file = join(runDir(repoRoot, id), "events.jsonl");
+  return existsSync(file) ? readFileSync(file, "utf8") : "";
+}
+
 export function listRuns(repoRoot: string): RunState[] {
   const dir = join(repoRoot, ".factory", "runs");
   if (!existsSync(dir)) return [];

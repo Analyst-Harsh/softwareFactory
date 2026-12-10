@@ -68,13 +68,20 @@ export type EventType =
   | "agent_start"
   | "agent_text" // assistant text (truncated)
   | "tool_use" // { tool, summary }
-  | "agent_end" // { ok, costUsd, error? }
+  | "agent_end" // { ok, costUsd, tokens, error? }
   | "gate" // gate opened / decided
   | "question" // questions asked / answered
   | "task" // { taskId, status: "start" | "done" | "failed" | "retry" }
   | "review" // { agent, verdict, findings }
   | "log"
   | "error";
+
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheCreationTokens: number;
+  cacheReadTokens: number;
+}
 
 export interface FactoryEvent {
   ts: string; // ISO timestamp
@@ -148,6 +155,7 @@ export interface RunState {
   sessions: Record<string, string>; // key (e.g. "planner", "requirements") -> SDK session id
   artifacts: Record<string, number>; // artifact name ("plan.md") -> latest revision number
   costUsd: number;
+  tokens?: TokenUsage; // optional so pre-change state.json loads
   commands: Commands; // resolved: workflow commands, else planner-provided
   gateDetails: Record<string, string[]>; // artifact name -> extra lines for its gate (e.g. open findings)
   build?: {

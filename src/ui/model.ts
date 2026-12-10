@@ -1,6 +1,7 @@
 // Pure dashboard reducer: FactoryEvents -> view state. No I/O here.
 import type { FactoryEvent, Finding } from "../types.js";
-import { fmtCost } from "./theme.js";
+import { tokensTotal } from "../usage.js";
+import { fmtCost, fmtTokens } from "./theme.js";
 
 export type PhaseStatus = "pending" | "running" | "done" | "failed";
 export interface PhaseView {
@@ -16,6 +17,7 @@ export interface AgentView {
   status: "running" | "done" | "failed";
   activity: string;
   costUsd: number;
+  tokens: number;
   updatedAt: string;
 }
 export interface LogLine {
@@ -31,6 +33,7 @@ export interface DashState {
   agents: Record<string, AgentView>;
   log: LogLine[];
   totalCost: number;
+  totalTokens: number;
   startedAt: number;
   pausing: boolean;
 }
@@ -50,6 +53,7 @@ export function initialState(o: {
     agents: {},
     log: [],
     totalCost: 0,
+    totalTokens: 0,
     startedAt: o.now ?? Date.now(),
     pausing: false,
   };
@@ -69,7 +73,10 @@ export function describe(e: FactoryEvent): [string, string] {
     case "agent_start":
       return ["start", ""];
     case "agent_end":
-      return d.ok === false ? ["failed", str(d.error)] : ["done", fmtCost(num(d.costUsd) ?? 0)];
+      if (d.ok === false) return ["failed", str(d.error)];
+      if (d.tokens && typeof d.tokens === "object")
+        return ["done", `${fmtTokens(tokensTotal(d.tokens))} tok ${fmtCost(num(d.costUsd) ?? 0)}`];
+      return ["done", fmtCost(num(d.costUsd) ?? 0)];
     case "phase_start":
     case "phase_end":
       return [e.type === "phase_start" ? "phase" : "phase✓", str(e.phase)];
@@ -97,7 +104,11 @@ export function reduce(s: DashState, a: Action): DashState {
   const e = a;
   const d = e.data ?? {};
   const next: DashState = { ...s };
-  if (e.type === "run_start") Object.assign(next, { pausing: false, runId: e.runId });
+  if (e.type === "run_start") {
+    Object.assign(next, { pausing: false, runId: e.runId });
+    if (typeof d.costUsd === "number") next.totalCost = d.costUsd;
+    if (d.tokens && typeof d.tokens === "object") next.totalTokens = tokensTotal(d.tokens);
+  }
 
   if ((e.type === "phase_start" || e.type === "phase_end") && e.phase) {
     const failed = d.ok === false || d.status === "failed";
@@ -130,6 +141,7 @@ export function reduce(s: DashState, a: Action): DashState {
       status: prev?.status ?? "running",
       activity: prev?.activity ?? "",
       costUsd: prev?.costUsd ?? 0,
+      tokens: prev?.tokens ?? 0,
       updatedAt: e.ts,
     };
     if (e.type === "agent_start") Object.assign(a, { status: "running", activity: "starting…" });
@@ -140,6 +152,9 @@ export function reduce(s: DashState, a: Action): DashState {
       const cost = num(d.costUsd) ?? 0;
       a.costUsd += cost;
       next.totalCost = s.totalCost + cost;
+      const t = tokensTotal(d.tokens);
+      a.tokens += t;
+      next.totalTokens = s.totalTokens + t;
       a.status = d.ok === false ? "failed" : "done";
       if (d.ok === false) a.activity = str(d.error) || "failed";
       else if (!a.activity.includes("blocking")) a.activity = "done";
@@ -161,4 +176,14 @@ export function visibleAgents(s: DashState, max = 6): AgentView[] {
         b.updatedAt.localeCompare(a.updatedAt),
     )
     .slice(0, max);
+}
+
+export function headerStats(s: DashState): { cost: string; tokens: string } {
+  return { cost: fmtCost(s.totalCost), tokens: `${fmtTokens(s.totalTokens)} tok` };
+}
+
+export function agentStats(a: AgentView): string {
+  return [a.tokens > 0 ? `${fmtTokens(a.tokens)} tok` : "", a.costUsd > 0 ? fmtCost(a.costUsd) : ""]
+    .filter(Boolean)
+    .join(" ");
 }

@@ -5,8 +5,9 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentResult, RunAgent, RunAgentOptions } from "../src/agent.js";
 import { resumeRun, startRun, topoSort } from "../src/engine.js";
-import { loadState, readArtifact } from "../src/state.js";
+import { loadState, readArtifact, saveState } from "../src/state.js";
 import type {
+  FactoryEvent,
   GateDecision,
   GateRequest,
   HumanIO,
@@ -14,6 +15,7 @@ import type {
   Task,
   Verdict,
 } from "../src/types.js";
+import { headerStats, initialState, reduce } from "../src/ui/model.js";
 
 const AGENTS = [
   "requirements",
@@ -47,6 +49,11 @@ phases:
 phases:
   - { id: overview, type: agent, agent: architect, output: overview.md }
   - { id: approve-overview, type: gate, show: overview.md }
+`,
+  twoagents: `
+phases:
+  - { id: reqs, type: agent, agent: requirements, output: requirements.md }
+  - { id: overview, type: agent, agent: architect, output: overview.md }
 `,
   build: `
 phases:
@@ -395,5 +402,120 @@ describe("engine", () => {
       "x",
       "y",
     ]);
+  });
+});
+
+describe("engine token totals", () => {
+  type Tok = {
+    inputTokens: number;
+    outputTokens: number;
+    cacheCreationTokens: number;
+    cacheReadTokens: number;
+  };
+  const tok = (i: number, o: number, cc: number, cr: number): Tok => ({
+    inputTokens: i,
+    outputTokens: o,
+    cacheCreationTokens: cc,
+    cacheReadTokens: cr,
+  });
+  // `tokens` is not on AgentResult until the feature lands, so state is read loosely.
+  type WithTokens = { tokens?: Tok; costUsd: number };
+
+  /** Wraps fakeAgent: per-agent tokens/cost in the result, and an agent_end event like the real runAgent. */
+  function tokenAgent(per: Record<string, { tokens: Tok; costUsd?: number }>) {
+    const fake = fakeAgent();
+    const runAgent = (async (o: RunAgentOptions) => {
+      const r = await fake.runAgent(o);
+      const extra = per[o.agent.name];
+      if (!extra) return r;
+      const costUsd = extra.costUsd ?? r.costUsd;
+      o.emit({
+        type: "agent_end",
+        agent: o.agent.name,
+        phase: o.phase,
+        data: { ok: true, costUsd, tokens: extra.tokens },
+      });
+      return { ...r, costUsd, tokens: extra.tokens };
+    }) as RunAgent;
+    return { runAgent, fake };
+  }
+
+  it("AC-3: totals from two agent invocations are persisted in state.json", async () => {
+    const repo = makeRepo();
+    const { runAgent } = tokenAgent({
+      requirements: { tokens: tok(100, 50, 20, 30) },
+      architect: { tokens: tok(10, 5, 0, 0) },
+    });
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "twoagents" },
+      { runAgent, io: fakeIO().io },
+    );
+    expect(s.status).toBe("done");
+    expect(loadState(repo, s.id).tokens).toEqual(tok(110, 55, 20, 30));
+  });
+
+  it("a new run has tokens defined (zeros when no agent reports usage)", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent();
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "overview" },
+      { runAgent: fake.runAgent, io: fakeIO({ gates: [{ action: "quit" }] }).io },
+    );
+    expect(s.status).toBe("paused");
+    expect(loadState(repo, s.id).tokens).toEqual(tok(0, 0, 0, 0));
+  });
+
+  /** Pause at the overview gate with the given persisted totals. */
+  async function pausedRun(patch: (st: Record<string, unknown>) => void) {
+    const repo = makeRepo();
+    const first = await startRun(
+      { cwd: repo, requirement: "x", workflow: "overview" },
+      { runAgent: fakeAgent().runAgent, io: fakeIO({ gates: [{ action: "quit" }] }).io },
+    );
+    expect(first.status).toBe("paused");
+    const st = loadState(repo, first.id);
+    patch(st as unknown as Record<string, unknown>);
+    saveState(st);
+    return { repo, id: first.id };
+  }
+
+  it("AC-4: resume continues from persisted cost/tokens and the dashboard header matches", async () => {
+    const { repo, id } = await pausedRun((st) => {
+      st.costUsd = 1;
+      st.tokens = tok(800, 200, 0, 0);
+    });
+    const { runAgent } = tokenAgent({ architect: { tokens: tok(400, 100, 0, 0), costUsd: 0.5 } });
+    const events: FactoryEvent[] = [];
+    const { io } = fakeIO({ gates: [{ action: "changes", notes: "more" }, { action: "approve" }] });
+    io.notify = (e) => events.push(e);
+
+    const r = await resumeRun(loadState(repo, id), { runAgent, io });
+    expect(r.status).toBe("done");
+    // dynamic import: keeps the pre-existing tests loadable until src/usage.ts exists
+    const { tokensTotal } = await import("../src/usage.js");
+    const persisted = loadState(repo, id) as unknown as WithTokens;
+    expect(persisted.costUsd).toBeCloseTo(1.5, 6);
+    expect(persisted.tokens && tokensTotal(persisted.tokens)).toBe(1500);
+
+    const start = events.find((e) => e.type === "run_start");
+    expect(start?.data?.costUsd).toBe(1);
+    expect(start?.data?.tokens).toEqual(tok(800, 200, 0, 0));
+
+    let s = initialState({ title: "t", phases: [] });
+    for (const ev of events) s = reduce(s, ev);
+    expect(headerStats(s)).toEqual({ cost: "$1.50", tokens: "1.5k tok" });
+  });
+
+  it("FR-13: resuming an old state without tokens works and counts only new usage", async () => {
+    const { repo, id } = await pausedRun((st) => {
+      delete st.tokens;
+    });
+    expect((loadState(repo, id) as unknown as WithTokens).tokens).toBeUndefined();
+    const { runAgent } = tokenAgent({ architect: { tokens: tok(400, 100, 0, 0), costUsd: 0.5 } });
+    const { io } = fakeIO({ gates: [{ action: "changes", notes: "more" }, { action: "approve" }] });
+
+    const r = await resumeRun(loadState(repo, id), { runAgent, io });
+    expect(r.status).toBe("done");
+    expect((loadState(repo, id) as unknown as WithTokens).tokens).toEqual(tok(400, 100, 0, 0));
   });
 });

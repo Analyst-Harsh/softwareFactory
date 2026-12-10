@@ -12,6 +12,7 @@ import {
   listRuns,
   loadState,
   readArtifact,
+  readEvents,
   runDir,
   saveState,
   writeArtifact,
@@ -313,6 +314,123 @@ describe("runAgent", () => {
     const second = await runAgent({ ...base, io: {} as HumanIO, resume: "sess-resume" });
     expect(first.costUsd).toBe(1);
     expect(second.costUsd).toBeCloseTo(0.5);
+  });
+});
+
+describe("runAgent token capture", () => {
+  afterEach(() => setQueryImpl());
+
+  const agent = parseAgentFile("---\nname: builder\ntools: Read\n---\nYou build.", "fallback");
+  const ZERO = { inputTokens: 0, outputTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0 };
+
+  const run = async (): Promise<{
+    res: Awaited<ReturnType<typeof runAgent>>;
+    end?: { type: string; data?: Record<string, unknown> };
+  }> => {
+    const events: { type: string; data?: Record<string, unknown> }[] = [];
+    const res = await runAgent({
+      agent,
+      prompt: "go",
+      cwd: "/r",
+      runId: "r",
+      phase: "p",
+      emit: (e) => events.push(e),
+      io: {} as HumanIO,
+    });
+    return { res, end: events.filter((e) => e.type === "agent_end").at(-1) };
+  };
+
+  const resultMsg = (extra: Record<string, unknown>) =>
+    ({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      result: "ok",
+      total_cost_usd: 0.1,
+      session_id: "s",
+      ...extra,
+    }) as unknown as SDKMessage;
+
+  it("AC-1: captures the four usage counts on agent_end and the result", async () => {
+    setQueryImpl(async function* () {
+      yield { type: "system", subtype: "init", session_id: "s" } as unknown as SDKMessage;
+      yield resultMsg({
+        usage: {
+          input_tokens: 100,
+          output_tokens: 50,
+          cache_creation_input_tokens: 20,
+          cache_read_input_tokens: 30,
+        },
+      });
+    });
+    const { res, end } = await run();
+    const expected = {
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheCreationTokens: 20,
+      cacheReadTokens: 30,
+    };
+    expect(end?.data?.tokens).toEqual(expected);
+    expect(res.tokens).toEqual(expected);
+    expect(end?.data?.ok).toBe(true);
+    expect(end?.data?.costUsd).toBeCloseTo(0.1);
+  });
+
+  it("AC-2a: result without usage yields all-zero tokens and ok", async () => {
+    setQueryImpl(async function* () {
+      yield { type: "system", subtype: "init", session_id: "s" } as unknown as SDKMessage;
+      yield resultMsg({});
+    });
+    const { res, end } = await run();
+    expect(end?.data?.tokens).toEqual(ZERO);
+    expect(res.tokens).toEqual(ZERO);
+    expect(res.ok).toBe(true);
+  });
+
+  it("AC-2b: stream throwing before a result yields all-zero tokens and ok:false", async () => {
+    setQueryImpl(async function* () {
+      yield { type: "system", subtype: "init", session_id: "s" } as unknown as SDKMessage;
+      throw new Error("kaput");
+    });
+    const { res, end } = await run();
+    expect(end?.data?.tokens).toEqual(ZERO);
+    expect(res.tokens).toEqual(ZERO);
+    expect(res).toMatchObject({ ok: false, error: "kaput" });
+  });
+
+  it("treats non-numeric usage fields as 0", async () => {
+    setQueryImpl(async function* () {
+      yield resultMsg({
+        usage: {
+          input_tokens: "x",
+          output_tokens: 7,
+          cache_creation_input_tokens: null,
+          cache_read_input_tokens: {},
+        },
+      });
+    });
+    const { res, end } = await run();
+    const expected = { ...ZERO, outputTokens: 7 };
+    expect(end?.data?.tokens).toEqual(expected);
+    expect(res.tokens).toEqual(expected);
+  });
+});
+
+describe("readEvents", () => {
+  it("returns the exact text written via appendEvent", () => {
+    const s = newState(tmp(), "evt111");
+    appendEvent(s, { ts: "t1", runId: s.id, type: "log" });
+    appendEvent(s, { ts: "t2", runId: s.id, type: "agent_end", data: { ok: true } });
+    const onDisk = readFileSync(join(runDir(s.repoRoot, s.id), "events.jsonl"), "utf8");
+    expect(onDisk.length).toBeGreaterThan(0);
+    expect(readEvents(s.repoRoot, s.id)).toBe(onDisk);
+  });
+
+  it("returns '' for a missing events file and creates nothing", () => {
+    const root = tmp();
+    expect(readEvents(root, "nope00")).toBe("");
+    expect(existsSync(runDir(root, "nope00"))).toBe(false);
+    expect(existsSync(join(root, ".factory"))).toBe(false);
   });
 });
 

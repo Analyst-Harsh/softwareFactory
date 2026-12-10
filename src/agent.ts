@@ -8,7 +8,8 @@ import {
   type SDKMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import { isLockedPath } from "./config.js";
-import type { AgentDef, FactoryEvent, HumanIO, Question } from "./types.js";
+import type { AgentDef, FactoryEvent, HumanIO, Question, TokenUsage } from "./types.js";
+import { tokensFromUsage, ZERO_TOKENS } from "./usage.js";
 
 export interface RunAgentOptions {
   agent: AgentDef;
@@ -32,6 +33,7 @@ export interface AgentResult<T = unknown> {
   text: string;
   sessionId?: string;
   costUsd: number;
+  tokens?: TokenUsage;
   error?: string;
 }
 
@@ -72,6 +74,7 @@ export const runAgent: RunAgent = async <T = unknown>(
   let rounds = 0;
   let sessionId: string | undefined;
   let costUsd = 0;
+  let tokens: TokenUsage = { ...ZERO_TOKENS };
 
   const canUseTool: CanUseTool = async (name, input) => {
     if (name === ASK) {
@@ -136,7 +139,13 @@ export const runAgent: RunAgent = async <T = unknown>(
       network: { allowedDomains: o.sandbox.allowedDomains },
     };
 
-  let result: AgentResult<T> = { ok: false, text: "", costUsd: 0, error: "no result message" };
+  let result: AgentResult<T> = {
+    ok: false,
+    text: "",
+    costUsd: 0,
+    tokens,
+    error: "no result message",
+  };
   try {
     for await (const msg of queryImpl({ prompt: o.prompt, options })) {
       if (msg.type === "system" && msg.subtype === "init") {
@@ -153,6 +162,7 @@ export const runAgent: RunAgent = async <T = unknown>(
         }
       } else if (msg.type === "result") {
         sessionId ??= msg.session_id;
+        tokens = tokensFromUsage((msg as { usage?: unknown }).usage);
         const total = msg.total_cost_usd ?? 0;
         costUsd = Math.max(0, total - (o.resume ? (sessionCost.get(o.resume) ?? 0) : 0));
         if (sessionId) sessionCost.set(sessionId, Math.max(total, sessionCost.get(sessionId) ?? 0));
@@ -165,6 +175,7 @@ export const runAgent: RunAgent = async <T = unknown>(
             text: msg.result,
             sessionId,
             costUsd,
+            tokens,
             error: msg.is_error ? "is_error" : missing ? "no structured output" : undefined,
           };
         } else {
@@ -173,6 +184,7 @@ export const runAgent: RunAgent = async <T = unknown>(
             text: msg.errors.join("\n"),
             sessionId,
             costUsd,
+            tokens,
             error: msg.subtype,
           };
         }
@@ -184,11 +196,17 @@ export const runAgent: RunAgent = async <T = unknown>(
       text: "",
       sessionId,
       costUsd,
+      tokens,
       error: e instanceof Error ? e.message : String(e),
     };
   }
   try {
-    emit("agent_end", { ok: result.ok, costUsd: result.costUsd, error: result.error });
+    emit("agent_end", {
+      ok: result.ok,
+      costUsd: result.costUsd,
+      tokens: result.tokens ?? ZERO_TOKENS,
+      error: result.error,
+    });
   } catch {}
   return result;
 };

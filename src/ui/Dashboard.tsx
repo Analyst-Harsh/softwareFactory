@@ -3,8 +3,15 @@ import { Box, Text, useInput } from "ink";
 import BigText from "ink-big-text";
 import Gradient from "ink-gradient";
 import { type ReactNode, useEffect, useState } from "react";
-import { type AgentView, type DashState, type PhaseView, visibleAgents } from "./model.js";
-import { fmtClock, fmtCost, fmtElapsed, sym, theme } from "./theme.js";
+import {
+  type AgentView,
+  agentStats,
+  type DashState,
+  headerStats,
+  type PhaseView,
+  visibleAgents,
+} from "./model.js";
+import { fmtClock, fmtElapsed, sym, theme } from "./theme.js";
 
 const Divider = () => (
   <Box
@@ -37,6 +44,7 @@ function Phase({ p }: { p: PhaseView }) {
 
 function AgentRow({ a }: { a: AgentView }) {
   const roleColor = a.role ? theme[a.role] : theme.accent;
+  const stats = agentStats(a);
   return (
     <Box gap={1}>
       <Box width={30}>
@@ -57,7 +65,7 @@ function AgentRow({ a }: { a: AgentView }) {
           </Text>
         )}
       </Box>
-      {a.costUsd > 0 ? <Text color={theme.muted}>{fmtCost(a.costUsd)}</Text> : null}
+      {stats ? <Text color={theme.muted}>{stats}</Text> : null}
     </Box>
   );
 }
@@ -87,6 +95,7 @@ export function Dashboard({ state, columns, keysActive, onPause, children }: Das
   );
 
   const agents = visibleAgents(state);
+  const hs = headerStats(state);
   const log = state.log.slice(expanded ? -30 : -6);
   const head = ["factory", state.runId && `run ${state.runId}`, state.title]
     .filter(Boolean)
@@ -105,8 +114,11 @@ export function Dashboard({ state, columns, keysActive, onPause, children }: Das
             {head}
           </Text>
           <Text>
-            <Text color={theme.warn}>{fmtCost(state.totalCost)}</Text>
-            <Text color={theme.muted}> · {fmtElapsed(now - state.startedAt)}</Text>
+            <Text color={theme.warn}>{hs.cost}</Text>
+            <Text color={theme.muted}>
+              {" "}
+              · {hs.tokens} · {fmtElapsed(now - state.startedAt)}
+            </Text>
           </Text>
         </Box>
         <Box gap={2} flexWrap="wrap">
