@@ -1,0 +1,22 @@
+# dependencies & build output
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# factory runtime data (runs, worktrees) when dogfooding the factory on itself
+.factory/runs/
+.factory/worktrees/
+
+# secrets
+.env
+.env.*
+!.env.example
+
+# logs & OS/editor files
+*.log
+npm-debug.log*
+.DS_Store
+.idea/
+.vscode/
+*.swp

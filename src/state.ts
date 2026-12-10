@@ -1,0 +1,79 @@
+import { randomBytes } from "node:crypto";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
+import { extname, join } from "node:path";
+import type { FactoryEvent, RunState } from "./types.js";
+
+export function runDir(repoRoot: string, id: string): string {
+  return join(repoRoot, ".factory", "runs", id);
+}
+
+const artifactsDir = (s: RunState) => join(runDir(s.repoRoot, s.id), "artifacts");
+
+/** "plan.md", 2 -> "plan.v2.md" */
+function revName(name: string, rev: number): string {
+  const ext = extname(name);
+  return `${name.slice(0, name.length - ext.length)}.v${rev}${ext}`;
+}
+
+export function artifactPath(state: RunState, name: string, rev?: number): string {
+  const r = rev ?? state.artifacts[name];
+  return join(artifactsDir(state), r ? revName(name, r) : name);
+}
+
+export function writeArtifact(
+  state: RunState,
+  name: string,
+  content: string,
+): { path: string; rev: number; prevPath?: string } {
+  const rev = (state.artifacts[name] ?? 0) + 1;
+  mkdirSync(artifactsDir(state), { recursive: true });
+  const path = artifactPath(state, name, rev);
+  writeFileSync(path, content);
+  writeFileSync(join(artifactsDir(state), name), content);
+  state.artifacts[name] = rev;
+  return { path, rev, prevPath: rev > 1 ? artifactPath(state, name, rev - 1) : undefined };
+}
+
+export function readArtifact(state: RunState, name: string): string | undefined {
+  const p = join(artifactsDir(state), name);
+  return existsSync(p) ? readFileSync(p, "utf8") : undefined;
+}
+
+export function saveState(state: RunState): void {
+  const dir = runDir(state.repoRoot, state.id);
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, "state.json");
+  writeFileSync(`${file}.tmp`, JSON.stringify(state, null, 2));
+  renameSync(`${file}.tmp`, file);
+}
+
+export function loadState(repoRoot: string, id: string): RunState {
+  return JSON.parse(readFileSync(join(runDir(repoRoot, id), "state.json"), "utf8")) as RunState;
+}
+
+export function listRuns(repoRoot: string): RunState[] {
+  const dir = join(repoRoot, ".factory", "runs");
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter((id) => existsSync(join(dir, id, "state.json")))
+    .map((id) => loadState(repoRoot, id))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+export function appendEvent(state: RunState, ev: FactoryEvent): void {
+  const dir = runDir(state.repoRoot, state.id);
+  mkdirSync(dir, { recursive: true });
+  appendFileSync(join(dir, "events.jsonl"), `${JSON.stringify(ev)}\n`);
+}
+
+export function newRunId(): string {
+  return randomBytes(3).toString("hex");
+}

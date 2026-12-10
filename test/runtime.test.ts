@@ -1,0 +1,347 @@
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Options, PermissionResult, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import { afterEach, describe, expect, it } from "vitest";
+import { runAgent, setQueryImpl } from "../src/agent.js";
+import { isLockedPath, parseAgentFile } from "../src/config.js";
+import { changedFiles, commitAll, git, hasCommits, mergeBranch, resetHard } from "../src/git.js";
+import {
+  appendEvent,
+  artifactPath,
+  listRuns,
+  loadState,
+  readArtifact,
+  runDir,
+  saveState,
+  writeArtifact,
+} from "../src/state.js";
+import type { HumanIO, Question, RunState } from "../src/types.js";
+
+const tmp = () => mkdtempSync(join(tmpdir(), "sf-rt-"));
+
+function newState(repoRoot: string, id: string, createdAt = new Date().toISOString()): RunState {
+  return {
+    id,
+    workflow: "feature",
+    requirement: "x",
+    status: "running",
+    createdAt,
+    repoRoot,
+    worktree: "",
+    branch: `factory/${id}`,
+    baseRef: "",
+    phaseIndex: 0,
+    sessions: {},
+    artifacts: {},
+    costUsd: 0,
+    commands: {},
+    gateDetails: {},
+  };
+}
+
+describe("state", () => {
+  it("saves atomically, loads, lists newest first", () => {
+    const root = tmp();
+    const a = newState(root, "aaa111", "2026-01-01T00:00:00Z");
+    const b = newState(root, "bbb222", "2026-02-01T00:00:00Z");
+    saveState(a);
+    saveState(b);
+    expect(existsSync(join(runDir(root, "aaa111"), "state.json.tmp"))).toBe(false);
+    expect(loadState(root, "aaa111")).toEqual(a);
+    expect(listRuns(root).map((r) => r.id)).toEqual(["bbb222", "aaa111"]);
+    appendEvent(a, { ts: "t", runId: a.id, type: "log" });
+    appendEvent(a, { ts: "t", runId: a.id, type: "log" });
+    expect(
+      readFileSync(join(runDir(root, a.id), "events.jsonl"), "utf8")
+        .trim()
+        .split("\n"),
+    ).toHaveLength(2);
+  });
+
+  it("writes artifact revisions and a latest copy", () => {
+    const s = newState(tmp(), "ccc333");
+    const r1 = writeArtifact(s, "plan.md", "one");
+    expect(r1).toMatchObject({ rev: 1, prevPath: undefined });
+    expect(r1.path.endsWith("artifacts/plan.v1.md")).toBe(true);
+    const r2 = writeArtifact(s, "plan.md", "two");
+    expect(r2.rev).toBe(2);
+    expect(r2.prevPath).toBe(r1.path);
+    expect(artifactPath(s, "plan.md")).toBe(r2.path);
+    expect(readFileSync(r1.path, "utf8")).toBe("one");
+    expect(readArtifact(s, "plan.md")).toBe("two");
+    expect(writeArtifact(s, "tasks.json", "[]").path.endsWith("tasks.v1.json")).toBe(true);
+    expect(readArtifact(s, "missing.md")).toBeUndefined();
+  });
+});
+
+describe("git", () => {
+  function repo(): string {
+    const d = tmp();
+    git(["init", "-q", "-b", "main"], d);
+    git(["config", "user.email", "t@t"], d);
+    git(["config", "user.name", "t"], d);
+    git(["config", "commit.gpgsign", "false"], d);
+    return d;
+  }
+
+  it("changedFiles, commitAll, resetHard", () => {
+    const d = repo();
+    expect(hasCommits(d)).toBe(false);
+    writeFileSync(join(d, "a.txt"), "a");
+    const base = commitAll(d, "init");
+    expect(hasCommits(d)).toBe(true);
+    expect(commitAll(d, "noop")).toBe(base);
+    writeFileSync(join(d, "a.txt"), "changed");
+    writeFileSync(join(d, "b.txt"), "new");
+    expect(changedFiles(d, base).sort()).toEqual(["a.txt", "b.txt"]);
+    const c2 = commitAll(d, "second");
+    expect(c2).not.toBe(base);
+    expect(changedFiles(d, base).sort()).toEqual(["a.txt", "b.txt"]);
+    writeFileSync(join(d, "c.txt"), "junk");
+    resetHard(d, base);
+    expect(readFileSync(join(d, "a.txt"), "utf8")).toBe("a");
+    expect(existsSync(join(d, "b.txt"))).toBe(false);
+    expect(existsSync(join(d, "c.txt"))).toBe(false);
+  });
+
+  it("mergeBranch returns false and aborts on conflict", () => {
+    const d = repo();
+    writeFileSync(join(d, "f.txt"), "base");
+    commitAll(d, "base");
+    git(["checkout", "-q", "-b", "other"], d);
+    writeFileSync(join(d, "f.txt"), "other");
+    commitAll(d, "other");
+    git(["checkout", "-q", "main"], d);
+    writeFileSync(join(d, "f.txt"), "main");
+    commitAll(d, "main");
+    expect(mergeBranch(d, "other")).toBe(false);
+    expect(git(["status", "--porcelain"], d)).toBe("");
+    git(["checkout", "-q", "-b", "clean"], d);
+    writeFileSync(join(d, "g.txt"), "g");
+    commitAll(d, "g");
+    git(["checkout", "-q", "main"], d);
+    expect(mergeBranch(d, "clean")).toBe(true);
+  });
+});
+
+describe("runAgent", () => {
+  afterEach(() => setQueryImpl());
+
+  const agent = parseAgentFile(
+    "---\nname: builder\ntools: Read, Write\nmodel: sonnet\nbudgetUsd: 2\n---\nYou build.",
+    "fallback",
+  );
+
+  it("streams events, routes permissions and returns structured output", async () => {
+    const decisions: Record<string, PermissionResult | null> = {};
+    let seen: Options | undefined;
+    setQueryImpl(async function* ({ options }) {
+      seen = options;
+      yield { type: "system", subtype: "init", session_id: "sess-1" } as unknown as SDKMessage;
+      yield {
+        type: "assistant",
+        message: {
+          content: [
+            { type: "text", text: "Working on it" },
+            {
+              type: "tool_use",
+              id: "t1",
+              name: "Write",
+              input: { file_path: "src/a.ts", content: "x" },
+            },
+          ],
+        },
+      } as unknown as SDKMessage;
+      const can = options!.canUseTool!;
+      const sig = { signal: new AbortController().signal } as Parameters<typeof can>[2];
+      decisions.read = await can("Read", { file_path: "a" }, sig);
+      decisions.bash = await can("Bash", { command: "rm -rf /" }, sig);
+      const questions: Question[] = [
+        { question: "DB?", header: "DB", options: [{ label: "sqlite" }], multiSelect: false },
+      ];
+      decisions.ask1 = await can("AskUserQuestion", { questions }, sig);
+      decisions.ask2 = await can("AskUserQuestion", { questions }, sig);
+      yield {
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        result: "done",
+        total_cost_usd: 0.42,
+        session_id: "sess-1",
+        structured_output: { summary: "s", body: "b" },
+      } as unknown as SDKMessage;
+    });
+
+    const asked: Question[][] = [];
+    const io = {
+      ask: async (q: Question[]) => (asked.push(q), { "DB?": "sqlite" }),
+    } as unknown as HumanIO;
+    const events: { type: string; data?: Record<string, unknown> }[] = [];
+    const res = await runAgent<{ summary: string }>({
+      agent,
+      prompt: "go",
+      cwd: "/repo",
+      runId: "r1",
+      phase: "p1",
+      emit: (e) => events.push(e),
+      io,
+      schema: { type: "object" },
+      interactive: true,
+      maxQuestionRounds: 1,
+      sandbox: { enabled: true, allowedDomains: ["registry.npmjs.org"] },
+      lockedPaths: ["tests/"],
+    });
+
+    expect(res).toMatchObject({
+      ok: true,
+      text: "done",
+      sessionId: "sess-1",
+      costUsd: 0.42,
+      output: { summary: "s" },
+    });
+    expect(seen?.tools).toEqual(["Read", "Write", "AskUserQuestion"]);
+    expect(seen?.allowedTools).toBeUndefined();
+    expect(seen?.maxBudgetUsd).toBe(2);
+    expect(seen?.sandbox).toEqual({
+      enabled: true,
+      failIfUnavailable: false,
+      network: { allowedDomains: ["registry.npmjs.org"] },
+    });
+    expect(seen?.outputFormat).toEqual({ type: "json_schema", schema: { type: "object" } });
+
+    expect(decisions.read?.behavior).toBe("allow");
+    expect(decisions.bash?.behavior).toBe("deny");
+    expect(decisions.ask1).toMatchObject({
+      behavior: "allow",
+      updatedInput: { answers: { "DB?": "sqlite" } },
+    });
+    expect(decisions.ask2).toMatchObject({
+      behavior: "deny",
+      message: expect.stringContaining("Question limit"),
+    });
+    expect(asked).toHaveLength(1);
+
+    const types = events.map((e) => e.type);
+    expect(types[0]).toBe("agent_start");
+    expect(events[0].data?.sessionId).toBe("sess-1");
+    expect(types).toContain("agent_text");
+    expect(events.find((e) => e.type === "tool_use")?.data).toEqual({
+      tool: "Write",
+      summary: "src/a.ts",
+    });
+    expect(events.at(-1)).toMatchObject({ type: "agent_end", data: { ok: true, costUsd: 0.42 } });
+
+    // locked-path hook
+    const hook = seen!.hooks!.PreToolUse![0];
+    expect(hook.matcher).toBe("Write|Edit|MultiEdit|NotebookEdit");
+    const sig = { signal: new AbortController().signal };
+    const denied = await hook.hooks[0](
+      { tool_input: { file_path: "/repo/tests/a.test.ts" } } as never,
+      "id",
+      sig,
+    );
+    expect(denied).toMatchObject({ hookSpecificOutput: { permissionDecision: "deny" } });
+    expect(
+      await hook.hooks[0]({ tool_input: { file_path: "src/a.ts" } } as never, "id", sig),
+    ).toEqual({});
+  });
+
+  it("denies AskUserQuestion when not interactive and never throws", async () => {
+    let decision: PermissionResult | null | undefined;
+    setQueryImpl(async function* ({ options }) {
+      decision = await options!.canUseTool!("AskUserQuestion", { questions: [] }, {
+        signal: new AbortController().signal,
+      } as never);
+      yield { type: "system", subtype: "init", session_id: "s" } as unknown as SDKMessage;
+      throw new Error("boom");
+    });
+    const res = await runAgent({
+      agent,
+      prompt: "go",
+      cwd: "/repo",
+      runId: "r",
+      phase: "p",
+      emit: () => {},
+      io: {} as HumanIO,
+    });
+    expect(decision).toMatchObject({
+      behavior: "deny",
+      message: expect.stringContaining("No user is available"),
+    });
+    expect(res).toMatchObject({ ok: false, error: "boom", sessionId: "s" });
+  });
+
+  it("maps error results", async () => {
+    setQueryImpl(async function* () {
+      yield {
+        type: "result",
+        subtype: "error_max_budget_usd",
+        is_error: true,
+        errors: ["over budget"],
+        total_cost_usd: 1.5,
+        session_id: "s",
+      } as unknown as SDKMessage;
+    });
+    const res = await runAgent({
+      agent,
+      prompt: "go",
+      cwd: "/r",
+      runId: "r",
+      phase: "p",
+      emit: () => {},
+      io: {} as HumanIO,
+    });
+    expect(res).toMatchObject({ ok: false, error: "error_max_budget_usd", costUsd: 1.5 });
+  });
+
+  it("counts only new spend when resuming a session (SDK totals include earlier turns)", async () => {
+    let total = 1;
+    setQueryImpl(async function* () {
+      yield {
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        result: "ok",
+        total_cost_usd: total,
+        session_id: "sess-resume",
+      } as unknown as SDKMessage;
+    });
+    const base = { agent, prompt: "go", cwd: "/r", runId: "r", phase: "p", emit: () => {} };
+    const first = await runAgent({ ...base, io: {} as HumanIO });
+    total = 1.5;
+    const second = await runAgent({ ...base, io: {} as HumanIO, resume: "sess-resume" });
+    expect(first.costUsd).toBe(1);
+    expect(second.costUsd).toBeCloseTo(0.5);
+  });
+});
+
+describe("config helpers", () => {
+  it("parseAgentFile handles frontmatter, lists and inherit", () => {
+    const a = parseAgentFile(
+      "---\ntools: [Read, Grep]\nmodel: inherit\nmaxTurns: 5\n---\nBody\n",
+      "x",
+    );
+    expect(a).toMatchObject({
+      name: "x",
+      tools: ["Read", "Grep"],
+      model: undefined,
+      maxTurns: 5,
+      prompt: "Body",
+    });
+    expect(parseAgentFile("just a prompt", "y")).toMatchObject({
+      name: "y",
+      tools: [],
+      prompt: "just a prompt",
+    });
+  });
+
+  it("isLockedPath matches dirs, regexes and exact paths", () => {
+    const rules = ["tests/", "re:\\.(test|spec)\\.[cm]?[jt]sx?$", "jest.config.js"];
+    expect(isLockedPath("tests/a.ts", rules)).toBe(true);
+    expect(isLockedPath("pkg/tests/a.ts", rules)).toBe(true);
+    expect(isLockedPath("src/a.spec.tsx", rules)).toBe(true);
+    expect(isLockedPath("./jest.config.js", rules)).toBe(true);
+    expect(isLockedPath("src/a.ts", rules)).toBe(false);
+  });
+});

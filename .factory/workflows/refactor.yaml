@@ -1,0 +1,57 @@
+# softwareFactory workflow: refactor
+#
+#   factory run -w refactor "extract the billing logic from routes/ into a service module"
+#
+# Behaviour must NOT change. The existing test suite is the contract: it is locked and must stay
+# green after every task (compared against the baseline run before the build starts).
+# No clarify phase and no new acceptance tests - the planner works from the request text alone.
+# See feature.yaml for a description of every field and phase type.
+
+name: refactor
+description: Plan (behaviour-preserving) -> approve -> build; the existing suite
+  must stay green.
+
+budgetUsd: 25 # whole-run cap in USD
+
+commands:
+  {
+    install: npm install,
+    build: npm run build,
+    lint: npm run lint,
+    test: npm test
+  } # filled by `factory init` for existing repos, e.g.
+#   build: npm run build
+#   lint: npm run lint
+#   test: npm test
+
+lockedPaths:
+  - tests/
+  - test/
+  - __tests__/
+  - "re:\\.(test|spec)\\.[cm]?[jt]sx?$"
+
+sandbox:
+  enabled: true
+  allowedDomains: [ registry.npmjs.org, pypi.org, files.pythonhosted.org, github.com ]
+
+phases:
+  # inputs: [] - there are no earlier artifacts; the planner gets the request and reads the code.
+  - id: plan
+    type: egm
+    elephant: planner
+    goldfish: [ ai-architect-reviewer, code-reviewer ]
+    inputs: []
+    maxRounds: 3
+
+  - id: approve-plan
+    type: gate
+    show: plan.md
+    title: Approve refactor plan
+
+  - id: build
+    type: implement
+    builders: [ uiux-builder, backend-builder, infra-builder ]
+    testBuilder: test-builder
+    reviewers: [ code-reviewer, quality-reviewer ]
+    fixer: backend-builder
+    maxRetries: 2

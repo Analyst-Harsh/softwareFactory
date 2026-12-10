@@ -1,0 +1,116 @@
+# softwareFactory workflow: feature (the full flow)
+#
+#   factory run "add password reset via email"            # uses this file (default workflow)
+#   factory run -w feature "..."                          # same, explicit
+#
+# A workflow is an ordered list of phases. Reorder them, delete them, or copy this file to
+# .factory/workflows/<your-name>.yaml and run it with `factory run -w <your-name> "..."`.
+#
+# Agents are referenced by name and live in .claude/agents/<name>.md. Change an agent's model,
+# tools, maxTurns or per-call budgetUsd in its frontmatter - no code change needed. Swap an agent
+# by writing your own file and putting its name here. Every name used below must exist.
+
+name: feature
+description: Clarify -> overview -> approve -> Elephant-Goldfish plan -> approve
+  -> build with reviews.
+
+# Hard cap for the whole run, in USD. The run pauses cleanly (resumable) when it is reached.
+# Per-call caps are set per agent with `budgetUsd:` in the agent's frontmatter.
+budgetUsd: 10
+
+# Commands the engine runs itself (baseline check, after every task, final regression gate).
+# Leave empty for a new project: the planner's scaffold task sets them up and reports them.
+# `factory init` fills these in for existing repos from the detected manifests / CI.
+commands:
+  {
+    install: npm install,
+    build: npm run build,
+    lint: npm run lint,
+    test: npm test
+  }
+#   install: npm ci
+#   build: npm run build
+#   lint: npm run lint
+#   test: npm test
+
+# Test locking: paths builders may NOT modify. Only the test-builder can edit them.
+# The engine denies Write/Edit on these and fails any task whose git diff touches them (even via Bash).
+#   "dir/"   - a folder anywhere in the tree
+#   "file"   - one exact repo-relative path
+#   "re:..." - a regular expression matched against the repo-relative path
+lockedPaths:
+  - tests/
+  - test/
+  - __tests__/
+  - "re:\\.(test|spec)\\.[cm]?[jt]sx?$"
+#  - "re:_test\\.go$"          # Go
+#  - "re:(^|/)test_[^/]+\\.py$" # pytest
+
+# Bash sandbox for agents. Network is limited to the domains below (package registries by default).
+# Add your private registry here; set enabled: false only if you trust the environment.
+sandbox:
+  enabled: true
+  allowedDomains:
+    - registry.npmjs.org
+    - pypi.org
+    - files.pythonhosted.org
+    - github.com
+
+# Phase types:
+#   agent     - run one agent; it writes `output` (an artifact in .factory/runs/<id>/artifacts/).
+#               `inputs` are earlier artifacts fed into its prompt. `interactive: true` lets it ask you
+#               multiple-choice questions; `maxQuestionRounds` caps how many batches (default 3).
+#   gate      - stop and show artifact `show` for approval: [v]iew [d]iff [e]dit [c]hanges [a]pprove [q]uit.
+#   egm       - Elephant-Goldfish planning. `elephant` (long-lived session) writes `output` (default
+#               plan.md) plus tasks.json; each `goldfish` reviewer checks it with fresh context. Loops until
+#               no P0/P1 findings or `maxRounds`, then the next gate shows any open findings.
+#   implement - build tasks.json in order on the run's branch. `testBuilder` tasks run first and their
+#               tests get locked; `builders` are the agents tasks may be assigned to; each task must
+#               pass build + lint; the full test suite runs once all tasks are done, then `reviewers` check the diff. P0/P1 or failing tests go to `fixer`,
+#               up to `maxRetries` times, then you decide. `parallel: true` (experimental) runs independent
+#               tasks with non-overlapping files in parallel worktrees.
+phases:
+  - id: clarify
+    type: agent
+    agent: requirements
+    output: requirements.md
+    interactive: true
+    maxQuestionRounds: 3
+
+  - id: approve-requirements
+    type: gate
+    show: requirements.md
+    title: Approve requirements
+
+  - id: overview
+    type: agent
+    agent: architect # greenfield: architecture; existing repo: change proposal
+    output: overview.md
+    inputs: [ requirements.md ]
+
+  - id: approve-overview
+    type: gate
+    show: overview.md
+    title: Approve overview
+
+  - id: plan
+    type: egm
+    elephant: planner
+    goldfish: [ ai-architect-reviewer, security-reviewer ]
+    inputs: [ requirements.md, overview.md ]
+    output: plan.md
+    maxRounds: 3
+
+  - id: approve-plan
+    type: gate
+    show: plan.md
+    title: Approve plan
+
+  - id: build
+    type: implement
+    builders: [ uiux-builder, backend-builder, infra-builder ]
+    testBuilder: test-builder
+    reviewers: [ code-reviewer, quality-reviewer, security-reviewer ]
+    fixer: backend-builder
+    maxRetries: 2
+    parallel: false
