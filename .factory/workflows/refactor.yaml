@@ -8,38 +8,18 @@
 # See feature.yaml for a description of every field and phase type.
 
 name: refactor
-description: Plan (behaviour-preserving) -> approve -> build; the existing suite
-  must stay green.
+description: Plan (behaviour-preserving) -> approve -> build; the existing suite must stay green.
 
-budgetUsd: 25 # whole-run cap in USD
+budgetUsd: 25                 # whole-run cap in USD
 
-commands:
-  {
-    install: npm install,
-    build: npm run build,
-    lint: npm run lint,
-    test: npm test
-  } # filled by `factory init` for existing repos, e.g.
-#   build: npm run build
-#   lint: npm run lint
-#   test: npm test
-
-lockedPaths:
-  - tests/
-  - test/
-  - __tests__/
-  - "re:\\.(test|spec)\\.[cm]?[jt]sx?$"
-
-sandbox:
-  enabled: true
-  allowedDomains: [ registry.npmjs.org, pypi.org, files.pythonhosted.org, github.com ]
+# Commands, locked test paths and the sandbox are repo settings: see .factory/config.yaml in the README.
 
 phases:
   # inputs: [] - there are no earlier artifacts; the planner gets the request and reads the code.
   - id: plan
     type: egm
     elephant: planner
-    goldfish: [ ai-architect-reviewer, code-reviewer ]
+    goldfish: [ai-architect-reviewer, code-reviewer]
     inputs: []
     maxRounds: 3
 
@@ -50,8 +30,8 @@ phases:
 
   - id: build
     type: implement
-    builders: [ uiux-builder, backend-builder, infra-builder ]
+    builders: [uiux-builder, backend-builder, infra-builder]
     testBuilder: test-builder
-    reviewers: [ code-reviewer, quality-reviewer ]
+    reviewers: [code-reviewer, quality-reviewer]
     fixer: backend-builder
     maxRetries: 2

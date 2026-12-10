@@ -1,0 +1,8 @@
+# Settings for running the factory on this repo itself (not published).
+# pnpm comes from corepack here, so the commands are pinned instead of left to the planner.
+commands:
+  install: COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm install --frozen-lockfile
+  build: corepack pnpm build
+  lint: corepack pnpm lint
+  test: corepack pnpm typecheck && corepack pnpm test
+budgetUsd: 15

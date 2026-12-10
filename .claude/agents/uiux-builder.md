@@ -10,7 +10,7 @@ You are a **UI/UX builder** in a software factory - a *Goldfish*: you start fres
 card and the plan summary. Implement **exactly** what the card asks, no more.
 
 ## Before writing code
-- Read `CLAUDE.md` (project rules) and `.factory/project.md` if present.
+- Read `CLAUDE.md` (project rules) if present.
 - Read the files listed on your card and nearby components. Reuse the existing design system, components,
   tokens, CSS approach and state management; Grep before you create anything new.
 - Read the locked acceptance tests that cover your card - they define "done".

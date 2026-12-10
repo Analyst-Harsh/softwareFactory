@@ -37,7 +37,7 @@ export interface Task {
 export interface PlanOutput extends DocOutput {
   tasks: Task[];
   declined: { issue: string; reason: string }[]; // Goldfish findings deliberately not applied
-  commands?: Commands; // greenfield: commands the scaffold will set up (used when workflow has none)
+  commands?: Commands; // install/build/lint/test the planner picked; .factory/config.yaml wins per key
 }
 
 export interface Commands {
@@ -52,10 +52,11 @@ export interface AgentDef {
   name: string;
   description: string;
   prompt: string; // markdown body = system prompt
-  tools: string[]; // allowed tools; anything else is denied
+  tools?: string[]; // allowed tools; anything else is denied. undefined = all tools (no `tools:` line)
   model?: string; // e.g. "opus", "sonnet", "haiku", "claude-opus-5-5[1m]"
   maxTurns?: number;
   budgetUsd?: number; // per-call cap, maps to maxBudgetUsd
+  canEditTests?: boolean; // may edit lockedPaths (the test builder); unset → the workflow's testBuilder
 }
 
 // ---------- events (events.jsonl is the GUI contract) ----------
@@ -156,12 +157,14 @@ export interface RunState {
   artifacts: Record<string, number>; // artifact name ("plan.md") -> latest revision number
   costUsd: number;
   tokens?: TokenUsage; // optional so pre-change state.json loads
-  commands: Commands; // resolved: workflow commands, else planner-provided
+  commands: Commands; // resolved: .factory/config.yaml, then the planner's for missing keys
   gateDetails: Record<string, string[]>; // artifact name -> extra lines for its gate (e.g. open findings)
   build?: {
     taskIndex: number; // next task to run
     lastTaskCommit: string; // safe point to reset to on resume
     baselineTestsPass?: boolean;
+    outOfScope?: Record<string, string[]>; // task id -> files it changed that its task didn't list
   };
   note?: string; // why it paused/failed, shown by `factory status`
+  worktreeRemoved?: boolean; // done run whose worktree was removed (branch kept)
 }

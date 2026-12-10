@@ -1,5 +1,3 @@
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import { readArtifact } from "./state.js";
 import type { Commands, Finding, PlanOutput, RunState, Task } from "./types.js";
 
@@ -52,7 +50,7 @@ export const PLAN_SCHEMA = {
       additionalProperties: false,
     },
   },
-  required: ["summary", "body", "tasks", "declined"],
+  required: ["summary", "body", "tasks", "declined", "commands"],
   additionalProperties: false,
 };
 
@@ -83,8 +81,6 @@ export const VERDICT_SCHEMA = {
 
 function context(state: RunState, inputs: string[] = []): string {
   const parts = [`# Requirement\n${state.requirement}`];
-  const map = join(state.repoRoot, ".factory", "project.md");
-  if (existsSync(map)) parts.push(`# Project map\n${readFileSync(map, "utf8")}`);
   for (const name of inputs) {
     const text = readArtifact(state, name);
     if (text !== undefined) parts.push(`# ${name}\n${text}`);
@@ -117,7 +113,7 @@ export function revisePrompt(notes: string): string {
 
 // ---------- Elephant-Goldfish ----------
 
-const PLAN_OUTPUT = `Return structured output: "summary" (5-10 lines), "body" (full plan markdown), "tasks" (ordered build tasks: id, title, agent, deps, files, description, interfaces?, acceptance[]; the scaffold task first; acceptance tests by the test builder before the code that satisfies them), "declined" (review findings you deliberately did not apply, each with a reason; [] if none) and, for a new project, "commands" (install/build/lint/test the scaffold will set up).`;
+const PLAN_OUTPUT = `Return structured output: "summary" (5-10 lines), "body" (full plan markdown), "tasks" (ordered build tasks: id, title, agent, deps, files, description, interfaces?, acceptance[]; the scaffold task first; acceptance tests by the test builder before the code that satisfies them), "declined" (review findings you deliberately did not apply, each with a reason; [] if none) and "commands" (install/build/lint/test: for an existing repo what its CI and manifests actually run, checking CI config first; for a new project what the scaffold will set up; omit a key the project has no step for).`;
 
 export function planPrompt(state: RunState, inputs: string[]): string {
   return `${context(state, inputs)}\n\n# Your job\nWrite the implementation plan and split it into small tasks a fresh builder can do from its task card alone.\n${PLAN_OUTPUT}`;

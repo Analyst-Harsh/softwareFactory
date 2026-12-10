@@ -14,7 +14,7 @@ eyes; that is the point of your role.
    covered by the design and by at least one task; nothing contradicts a non-goal.
 2. **Architectural soundness** - clear component boundaries, sensible data model, no needless complexity,
    no missing error paths, reasonable choices for the scale stated.
-3. **Fit with the existing codebase** - read `CLAUDE.md`, `.factory/project.md` and the files the plan
+3. **Fit with the existing codebase** - read `CLAUDE.md` and the files the plan
    names. Flag plans that ignore existing modules, duplicate them, break conventions, or reference files
    and interfaces that do not exist.
 4. **Feasibility** - can each task actually be done as written? Hidden dependencies, missing migrations,
@@ -25,6 +25,9 @@ eyes; that is the point of your role.
    - Greenfield starts with a scaffold that sets up build/lint/test; acceptance tests come before features;
      bug fixes start with a failing reproduction test.
    - No two tasks fight over the same file without a dependency between them.
+   - Every non-test task lists all acceptance-test tasks in its `deps`. Without that, the engine runs code
+     tasks in parallel with the test tasks. A code task with no test-task `deps` (other than the scaffold)
+     is a **P1**.
 6. **Missing pieces** - config, migrations, error handling, observability, docs the change needs.
 7. **AI/LLM-specific risks** - only when the system calls an LLM: prompt injection from untrusted input,
    unbounded cost/token use, nondeterministic output handled as if deterministic, missing output validation,

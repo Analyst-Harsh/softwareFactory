@@ -1,16 +1,35 @@
 #!/usr/bin/env node
-import { basename } from "node:path";
+import { existsSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
 import chalk from "chalk";
 import { Command } from "commander";
-import { runAgent } from "./agent.js";
-import { loadAgents, loadWorkflow } from "./config.js";
+import { preflight, runAgent } from "./agent.js";
+import { type CleanResult, cleanRuns } from "./cleanup.js";
+import {
+  blockedCommands,
+  configPath,
+  GUARDRAILS_PATH,
+  loadAgents,
+  loadGuardrails,
+  loadWorkflow,
+  PKG,
+  referencedAgents,
+  workflowPath,
+} from "./config.js";
 import { resumeRun, startRun } from "./engine.js";
 import { repoRootOf } from "./git.js";
-import { initProject } from "./init.js";
 import { listRuns, loadState, readEvents } from "./state.js";
 import type { HumanIO, RunState } from "./types.js";
 import { createIO, type IOMode, startGui } from "./ui/index.js";
-import { agentBreakdown, breakdownTable, runTokensCell, tokenSummary } from "./usage.js";
+import {
+  agentBreakdown,
+  breakdownTable,
+  runTokensCell,
+  summaryLines,
+  tokenSummary,
+  worktreeCell,
+} from "./usage.js";
 
 interface IOFlags {
   plain?: boolean;
@@ -22,8 +41,16 @@ const modeOf = (f: IOFlags): IOMode =>
 
 function repoRoot(): string {
   const root = repoRootOf(process.cwd());
-  if (!root) throw new Error("Not a git repository. Run `factory init` first.");
+  if (!root) throw new Error("Not a git repository (no factory runs here).");
   return root;
+}
+
+/** Stop before the first agent call if it would fail anyway (no login, no sandbox, no git identity). */
+function check(root: string, workflow: string): void {
+  const problems = preflight(loadWorkflow(root, workflow, loadAgents(root)).sandbox.enabled);
+  if (!problems.length) return;
+  for (const p of problems) console.error(chalk.red(`✗ ${p}`));
+  process.exit(2);
 }
 
 function makeIO(
@@ -56,11 +83,14 @@ function summary(s: RunState): void {
   console.log(
     `\n${chalk.bold("Run")} ${s.id}  ${color(s.status)}${s.note ? `  ${chalk.dim(s.note)}` : ""}`,
   );
-  console.log(`  branch:   ${s.branch}`);
-  console.log(`  worktree: ${s.worktree}`);
-  console.log(`  review:   git diff ${s.baseRef.slice(0, 12)}...${s.branch}`);
+  for (const l of summaryLines(s)) console.log(l);
   console.log(`  cost:     ${money(s.costUsd)}`);
   console.log(`  tokens:   ${tokenSummary(s.tokens)}`);
+  const outside = Object.entries(s.build?.outOfScope ?? {});
+  if (outside.length) {
+    console.log(chalk.yellow("  ⚠ edits outside their task (review these):"));
+    for (const [id, files] of outside) console.log(chalk.yellow(`    ${id}: ${files.join(", ")}`));
+  }
   if (s.status === "paused") console.log(chalk.dim(`  continue with: factory resume ${s.id}`));
   if (s.status === "failed") process.exitCode = 1;
 }
@@ -80,26 +110,6 @@ const program = new Command("factory").description(
 );
 
 program
-  .command("init")
-  .description("set up the factory in this repo (agents, workflows, project map)")
-  .option("--yes", "accept defaults without prompting")
-  .option("--plain", "plain output instead of the dashboard")
-  .action(async (f: IOFlags & { yes?: boolean }) => {
-    const cwd = process.cwd();
-    const io = createIO({
-      mode: modeOf(f),
-      title: `init ${basename(cwd)}`,
-      phases: [{ id: "init", type: "agent" }],
-    });
-    try {
-      await initProject({ cwd, yes: f.yes, io, runAgent });
-    } finally {
-      io.close();
-    }
-    console.log(chalk.green("factory init complete"));
-  });
-
-program
   .command("run")
   .description("run a workflow for a requirement")
   .argument("<requirement...>")
@@ -107,12 +117,12 @@ program
   .option("--plain", "plain output instead of the dashboard")
   .option("--answers <file>", "answers YAML for unattended runs")
   .action(async (words: string[], f: IOFlags & { workflow: string }) => {
-    const root = repoRoot();
+    const cwd = process.cwd();
+    const root = repoRootOf(cwd) ?? resolve(cwd); // not a repo yet: the engine sets one up
+    check(root, f.workflow);
     const requirement = words.join(" ");
     const io = makeIO(root, f.workflow, requirement.slice(0, 60), f);
-    await drive(io, () =>
-      startRun({ cwd: root, requirement, workflow: f.workflow }, { runAgent, io }),
-    );
+    await drive(io, () => startRun({ cwd, requirement, workflow: f.workflow }, { runAgent, io }));
   });
 
 program
@@ -127,6 +137,7 @@ program
     const root = repoRoot();
     const state = id ? loadState(root, id) : listRuns(root).find((r) => r.status === "paused");
     if (!state) throw new Error("No paused run to resume (pass an id to resume a specific run).");
+    check(root, state.workflow);
     const io = makeIO(root, state.workflow, state.requirement.slice(0, 60), f, state.id);
     await drive(io, () => resumeRun(state, { runAgent, io }));
   });
@@ -158,7 +169,7 @@ program
         runTokensCell(r.tokens),
         r.note ?? "",
         r.branch,
-        r.worktree,
+        worktreeCell(r),
       ]),
     ];
     printTable(rows);
@@ -173,12 +184,89 @@ program
   });
 
 program
+  .command("clean")
+  .description("remove worktrees, branches and records of failed and merged runs")
+  .argument("[id]")
+  .option("--all", "also clean paused and running runs")
+  .option("-y, --yes", "delete runs with unmerged work without asking")
+  .action(async (id: string | undefined, f: { all?: boolean; yes?: boolean }) => {
+    const root = repoRoot();
+    const rl =
+      process.stdin.isTTY && process.stdout.isTTY
+        ? createInterface({ input: process.stdin, output: process.stdout })
+        : undefined;
+    const confirm = rl
+      ? async (question: string) => /^y(es)?$/i.test((await rl.question(question)).trim())
+      : undefined;
+    let results: CleanResult[];
+    try {
+      results = await cleanRuns(root, { id, all: f.all, yes: f.yes, confirm });
+    } finally {
+      rl?.close();
+    }
+    if (results.length === 0) return console.log("Nothing to clean.");
+    for (const r of results) {
+      const head = `${r.id} ${r.status}`;
+      if (r.action === "removed") {
+        console.log(`${chalk.green("✓")} ${head}  removed ${r.parts.join(", ")}`);
+      } else if (r.action === "skipped") {
+        const extra =
+          (r.ahead && r.ahead > 0 ? ` (${r.ahead} commit(s))` : "") +
+          (r.dirty ? " (uncommitted changes)" : "");
+        console.log(`${chalk.dim("-")} ${head}  skipped: ${r.reason}${extra}`);
+      } else {
+        const done = r.parts.length ? ` (removed ${r.parts.join(", ")})` : "";
+        console.log(`${chalk.red("✗")} ${head}  failed: ${r.error}${done}`);
+        process.exitCode = 1;
+      }
+    }
+  });
+
+program
   .command("gui")
   .description("serve the web view of run events")
   .option("--port <n>", "port", "4317")
   .action(async (f: { port: string }) => {
     const { url } = await startGui({ repoRoot: repoRoot(), port: Number(f.port) });
     console.log(`factory gui: ${chalk.cyan(url)}  (Ctrl-C to stop)`);
+  });
+
+program
+  .command("config")
+  .description("show the effective settings for a workflow and where each comes from")
+  .option("-w, --workflow <name>", "workflow name", "feature")
+  .action((f: { workflow: string }) => {
+    const root = repoRootOf(process.cwd()) ?? process.cwd();
+    const agents = loadAgents(root);
+    const wf = loadWorkflow(root, f.workflow, agents);
+    const isPkg = resolve(root) === resolve(PKG);
+    const where = (p: string) => (p.startsWith(PKG) && !isPkg ? "built-in" : relative(root, p));
+    const hasConfig = existsSync(configPath(root));
+    const dim = chalk.dim;
+    const row = (k: string, v: string) => console.log(`${chalk.bold(k.padEnd(9))} ${v}`);
+    row("workflow", `${f.workflow}  ${dim(where(workflowPath(root, f.workflow)))}`);
+    row("config", hasConfig ? ".factory/config.yaml" : dim("none (all defaults)"));
+    row("budget", `$${wf.budgetUsd}`);
+    console.log(chalk.bold("commands"));
+    for (const k of ["install", "build", "lint", "test"] as const)
+      console.log(
+        `  ${k.padEnd(8)} ${wf.commands[k] ?? dim("chosen by the planner, shown at the plan gate")}`,
+      );
+    row(
+      "sandbox",
+      wf.sandbox.enabled
+        ? `on, network: ${wf.sandbox.allowedDomains.join(", ")}`
+        : chalk.yellow("off"),
+    );
+    row("guards", `${dim(GUARDRAILS_PATH)} (+ deny rules in your .claude/settings.json)`);
+    row("blocked", blockedCommands(loadGuardrails().permissions.deny).join(", "));
+    row("locked", wf.lockedPaths.join("  "));
+    console.log(chalk.bold("agents"));
+    for (const name of referencedAgents(wf)) {
+      const own = !isPkg && existsSync(join(root, ".claude", "agents", `${name}.md`));
+      const tools = agents.get(name)?.tools?.join(", ") ?? "all tools";
+      console.log(`  ${name.padEnd(22)} ${own ? "repo" : dim("built-in")}  ${dim(tools)}`);
+    }
   });
 
 program.parseAsync().catch((e: unknown) => {

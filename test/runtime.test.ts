@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { Options, PermissionResult, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { afterEach, describe, expect, it } from "vitest";
 import { runAgent, setQueryImpl } from "../src/agent.js";
-import { isLockedPath, parseAgentFile } from "../src/config.js";
+import { DEFAULT_LOCKED_PATHS, isLockedPath, parseAgentFile } from "../src/config.js";
 import { changedFiles, commitAll, git, hasCommits, mergeBranch, resetHard } from "../src/git.js";
 import {
   appendEvent,
@@ -204,11 +204,16 @@ describe("runAgent", () => {
     expect(seen?.tools).toEqual(["Read", "Write", "AskUserQuestion"]);
     expect(seen?.allowedTools).toBeUndefined();
     expect(seen?.maxBudgetUsd).toBe(2);
-    expect(seen?.sandbox).toEqual({
+    expect(seen?.sandbox).toMatchObject({
       enabled: true,
-      failIfUnavailable: false,
+      failIfUnavailable: true, // fails closed
       network: { allowedDomains: ["registry.npmjs.org"] },
     });
+    expect(seen?.sandbox?.filesystem?.denyRead).toContain("/repo/.env");
+    const settings = seen?.settings as { permissions: { deny: string[] } };
+    expect(settings.permissions.deny).toContain("Read(~/.aws/**)"); // from .claude/guardrails.json
+    expect(settings.permissions.deny).toContain("Bash(kubectl:*)");
+    expect(seen?.env?.PATH).toBe(process.env.PATH);
     expect(seen?.outputFormat).toEqual({ type: "json_schema", schema: { type: "object" } });
 
     expect(decisions.read?.behavior).toBe("allow");
@@ -234,7 +239,7 @@ describe("runAgent", () => {
     expect(events.at(-1)).toMatchObject({ type: "agent_end", data: { ok: true, costUsd: 0.42 } });
 
     // locked-path hook
-    const hook = seen!.hooks!.PreToolUse![0];
+    const hook = seen!.hooks!.PreToolUse!.find((h) => h.matcher !== "Bash")!;
     expect(hook.matcher).toBe("Write|Edit|MultiEdit|NotebookEdit");
     const sig = { signal: new AbortController().signal };
     const denied = await hook.hooks[0](
@@ -437,7 +442,7 @@ describe("readEvents", () => {
 describe("config helpers", () => {
   it("parseAgentFile handles frontmatter, lists and inherit", () => {
     const a = parseAgentFile(
-      "---\ntools: [Read, Grep]\nmodel: inherit\nmaxTurns: 5\n---\nBody\n",
+      "---\ntools: [Read, Grep]\nmodel: inherit\nmaxTurns: 5\ncanEditTests: true\n---\nBody\n",
       "x",
     );
     expect(a).toMatchObject({
@@ -445,13 +450,37 @@ describe("config helpers", () => {
       tools: ["Read", "Grep"],
       model: undefined,
       maxTurns: 5,
+      canEditTests: true,
       prompt: "Body",
     });
     expect(parseAgentFile("just a prompt", "y")).toMatchObject({
       name: "y",
-      tools: [],
+      tools: undefined, // no tools: line = all tools, like Claude Code
       prompt: "just a prompt",
+      canEditTests: undefined,
     });
+  });
+
+  it("default lockedPaths cover JS/TS, Go and Python test layouts", () => {
+    const locked = (p: string) => isLockedPath(p, DEFAULT_LOCKED_PATHS);
+    for (const p of [
+      "tests/x.py",
+      "src/__tests__/a.js",
+      "src/a.test.ts",
+      "b.spec.mjs",
+      "pkg/user_test.go",
+      "app/test_login.py",
+      "app/login_test.py",
+    ])
+      expect(locked(p), p).toBe(true);
+    for (const p of [
+      "src/app.ts",
+      "pkg/user.go",
+      "app/login.py",
+      "src/contest.py",
+      "latest_testing.go",
+    ])
+      expect(locked(p), p).toBe(false);
   });
 
   it("isLockedPath matches dirs, regexes and exact paths", () => {

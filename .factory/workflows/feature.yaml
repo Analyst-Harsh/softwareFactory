@@ -11,50 +11,14 @@
 # by writing your own file and putting its name here. Every name used below must exist.
 
 name: feature
-description: Clarify -> overview -> approve -> Elephant-Goldfish plan -> approve
-  -> build with reviews.
+description: Clarify -> overview -> approve -> Elephant-Goldfish plan -> approve -> build with reviews.
 
 # Hard cap for the whole run, in USD. The run pauses cleanly (resumable) when it is reached.
 # Per-call caps are set per agent with `budgetUsd:` in the agent's frontmatter.
-budgetUsd: 10
+budgetUsd: 50
 
-# Commands the engine runs itself (baseline check, after every task, final regression gate).
-# Leave empty for a new project: the planner's scaffold task sets them up and reports them.
-# `factory init` fills these in for existing repos from the detected manifests / CI.
-commands:
-  {
-    install: npm install,
-    build: npm run build,
-    lint: npm run lint,
-    test: npm test
-  }
-#   install: npm ci
-#   build: npm run build
-#   lint: npm run lint
-#   test: npm test
-
-# Test locking: paths builders may NOT modify. Only the test-builder can edit them.
-# The engine denies Write/Edit on these and fails any task whose git diff touches them (even via Bash).
-#   "dir/"   - a folder anywhere in the tree
-#   "file"   - one exact repo-relative path
-#   "re:..." - a regular expression matched against the repo-relative path
-lockedPaths:
-  - tests/
-  - test/
-  - __tests__/
-  - "re:\\.(test|spec)\\.[cm]?[jt]sx?$"
-#  - "re:_test\\.go$"          # Go
-#  - "re:(^|/)test_[^/]+\\.py$" # pytest
-
-# Bash sandbox for agents. Network is limited to the domains below (package registries by default).
-# Add your private registry here; set enabled: false only if you trust the environment.
-sandbox:
-  enabled: true
-  allowedDomains:
-    - registry.npmjs.org
-    - pypi.org
-    - files.pythonhosted.org
-    - github.com
+# Repo settings (commands, locked test paths, sandbox) live in .factory/config.yaml, not here.
+# Without it the planner picks the install/build/lint/test commands and shows them at the plan gate.
 
 # Phase types:
 #   agent     - run one agent; it writes `output` (an artifact in .factory/runs/<id>/artifacts/).
@@ -66,9 +30,10 @@ sandbox:
 #               no P0/P1 findings or `maxRounds`, then the next gate shows any open findings.
 #   implement - build tasks.json in order on the run's branch. `testBuilder` tasks run first and their
 #               tests get locked; `builders` are the agents tasks may be assigned to; each task must
-#               pass build + lint; the full test suite runs once all tasks are done, then `reviewers` check the diff. P0/P1 or failing tests go to `fixer`,
-#               up to `maxRetries` times, then you decide. `parallel: true` (experimental) runs independent
-#               tasks with non-overlapping files in parallel worktrees.
+#               pass build + lint; the full test suite runs once all tasks are done, then `reviewers` check the diff. P0/P1 findings go to the builder whose task owns the file (else `fixer`); failing tests go to `fixer`,
+#               up to `maxRetries` times, then you decide. Edits to files a task did not list are logged as
+#               warnings and listed at the end of the run. `parallel` (default true) runs independent
+#               tasks with non-overlapping files in parallel worktrees; set false to build one task at a time.
 phases:
   - id: clarify
     type: agent
@@ -84,9 +49,9 @@ phases:
 
   - id: overview
     type: agent
-    agent: architect # greenfield: architecture; existing repo: change proposal
+    agent: architect          # greenfield: architecture; existing repo: change proposal
     output: overview.md
-    inputs: [ requirements.md ]
+    inputs: [requirements.md]
 
   - id: approve-overview
     type: gate
@@ -96,8 +61,8 @@ phases:
   - id: plan
     type: egm
     elephant: planner
-    goldfish: [ ai-architect-reviewer, security-reviewer ]
-    inputs: [ requirements.md, overview.md ]
+    goldfish: [ai-architect-reviewer, security-reviewer]
+    inputs: [requirements.md, overview.md]
     output: plan.md
     maxRounds: 3
 
@@ -108,9 +73,9 @@ phases:
 
   - id: build
     type: implement
-    builders: [ uiux-builder, backend-builder, infra-builder ]
+    builders: [uiux-builder, backend-builder, infra-builder]
     testBuilder: test-builder
-    reviewers: [ code-reviewer, quality-reviewer, security-reviewer ]
+    reviewers: [code-reviewer, quality-reviewer, security-reviewer]
     fixer: backend-builder
     maxRetries: 2
-    parallel: false
+    parallel: true

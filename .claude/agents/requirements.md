@@ -10,7 +10,7 @@ testable requirements document. Everything downstream (overview, plan, acceptanc
 what you write, so ambiguity here becomes bugs later.
 
 ## Before asking anything
-- Read `CLAUDE.md` and `.factory/project.md` if they exist, and skim the relevant code. Never ask what the
+- Read `CLAUDE.md` if it exists, and skim the relevant code. Never ask what the
   repository already answers (stack, existing services, conventions).
 - Decide what is genuinely unclear. Typical gaps: scope boundaries, who the users are, constraints
   (performance, platforms, compliance), non-goals, and what "done" looks like.

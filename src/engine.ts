@@ -1,13 +1,23 @@
-import { copyFileSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
-import type { AgentResult, RunAgent, RunAgentOptions } from "./agent.js";
+import { copyFileSync, existsSync, readdirSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import {
+  type AgentResult,
+  blockedCommand,
+  type RunAgent,
+  type RunAgentOptions,
+  scrubEnv,
+} from "./agent.js";
+import { releaseWorktree } from "./cleanup.js";
 import {
   type AgentPhaseT,
+  blockedCommands,
   type EgmPhaseT,
   type GatePhaseT,
   type ImplementPhaseT,
   isLockedPath,
   loadAgents,
+  loadGuardrails,
   loadWorkflow,
   type Phase,
   type Workflow,
@@ -39,6 +49,7 @@ interface Ctx {
   wf: Workflow;
   agents: Map<string, AgentDef>;
   budgetAsk?: Promise<boolean>; // shared budget confirmation (parallel reviewers ask once)
+  installFailed?: Set<string>; // worktrees whose last install failed: retried before the next checks
 }
 
 type Blocking = Finding & { agent: string };
@@ -50,18 +61,39 @@ const truncateTail = (s: string, n = 8000) => (s.length > n ? `…[truncated]\n$
 
 // ---------- public API ----------
 
+/** Make `root` a git repo with at least one commit. Empty folder: just do it; files: ask first. */
+async function ensureRepo(root: string, io: HumanIO): Promise<void> {
+  const isRepo = !!git.repoRootOf(root);
+  if (isRepo && git.hasCommits(root)) return;
+  if (!isRepo && (root === homedir() || root === "/"))
+    throw new Error(`refusing to create a git repo in ${root}: cd into a project folder first`);
+  const files = readdirSync(root).filter((f) => f !== ".git" && f !== ".DS_Store");
+  if (
+    files.length &&
+    !(await io.confirm(
+      `${root} has no git history. Initialise git there and commit its ${files.length} top-level entries (.gitignore respected)?`,
+    ))
+  )
+    throw new Error("aborted: the factory needs a git repository with at least one commit");
+  if (!isRepo) git.git(["init"], root);
+  git.excludeLocally(root, [".factory/runs/", ".factory/worktrees/"]);
+  git.git(["add", "-A"], root);
+  git.git(["commit", "--allow-empty", "-m", "chore: initial commit"], root);
+}
+
 export async function startRun(
   opts: { cwd: string; requirement: string; workflow: string },
   deps: EngineDeps,
 ): Promise<RunState> {
-  const repoRoot = git.repoRootOf(opts.cwd);
-  if (!repoRoot) throw new Error("not a git repo — run factory init");
-  if (!git.hasCommits(repoRoot))
-    throw new Error("repository has no commits — commit something first");
+  const repoRoot = git.repoRootOf(opts.cwd) ?? resolve(opts.cwd);
   const wf = loadWorkflow(repoRoot, opts.workflow, loadAgents(repoRoot)); // fail before creating anything
+  await ensureRepo(repoRoot, deps.io);
+  git.excludeLocally(repoRoot, [".factory/runs/", ".factory/worktrees/"]);
   if (
     git.isDirty(repoRoot) &&
-    !(await deps.io.confirm("Uncommitted changes won't be included in the run. Continue?"))
+    !(await deps.io.confirm(
+      "Uncommitted changes (including CLAUDE.md and .claude/) won't be seen by the agents: they work from the last commit. Continue?",
+    ))
   )
     throw new Error("aborted: uncommitted changes");
 
@@ -85,7 +117,7 @@ export async function startRun(
     artifacts: {},
     costUsd: 0,
     tokens: { ...ZERO_TOKENS },
-    commands: { ...wf.commands },
+    commands: { ...wf.commands }, // pinned in .factory/config.yaml; the planner adds the rest
     gateDetails: {},
   };
   st.saveState(state);
@@ -93,6 +125,14 @@ export async function startRun(
     type: "run_start",
     data: { requirement: opts.requirement, workflow: opts.workflow, branch, worktree },
   });
+  if (!["CLAUDE.md", "AGENTS.md"].some((f) => existsSync(join(repoRoot, f))))
+    emitRaw(state, deps.io, {
+      type: "log",
+      data: {
+        message:
+          "tip: no CLAUDE.md, so agents learn the project from the code alone. Run `claude /init` and commit it for better results.",
+      },
+    });
   return execute(state, deps);
 }
 
@@ -147,11 +187,17 @@ async function call<T>(
 ): Promise<AgentResult<T>> {
   const agent = ctx.agents.get(agentName);
   if (!agent) throw new Error(`unknown agent: ${agentName}`);
+  // Tag task work (builds, retries, review fixes) so the UI shows one row per parallel task.
+  const taskId = sessionKey?.startsWith("task:") ? sessionKey.slice(5) : undefined;
   const res = await ctx.deps.runAgent<T>({
     cwd: ctx.state.worktree,
     runId: ctx.state.id,
     phase,
-    emit: (e) => emit(ctx, { ...e, data: { ...e.data, role: roleOf(ctx, agentName) } }),
+    emit: (e) =>
+      emit(ctx, {
+        ...e,
+        data: { ...e.data, role: roleOf(ctx, agentName), ...(taskId && { taskId }) },
+      }),
     io: ctx.deps.io,
     sandbox: ctx.wf.sandbox,
     ...o,
@@ -257,6 +303,7 @@ async function execute(state: RunState, deps: EngineDeps): Promise<RunState> {
     }
     state.status = "done";
     state.note = undefined;
+    releaseWorktree(state);
     st.saveState(state);
     emitRaw(state, deps.io, {
       type: "run_end",
@@ -264,6 +311,7 @@ async function execute(state: RunState, deps: EngineDeps): Promise<RunState> {
         status: "done",
         branch: state.branch,
         worktree: state.worktree,
+        worktreeRemoved: state.worktreeRemoved === true,
         costUsd: state.costUsd,
       },
     });
@@ -404,10 +452,21 @@ async function elephant(
   const plan = { ...r.output, declined: r.output.declined ?? [], tasks: r.output.tasks ?? [] };
   st.writeArtifact(ctx.state, phase.output, plan.body);
   st.writeArtifact(ctx.state, "tasks.json", JSON.stringify(plan.tasks, null, 2));
-  if (!Object.values(ctx.wf.commands).some(Boolean) && plan.commands)
-    ctx.state.commands = { ...plan.commands, ...ctx.wf.commands };
+  ctx.state.commands = planCommands(ctx, plan.commands);
   save(ctx);
   return plan;
+}
+
+/** The planner's commands, with the ones pinned in .factory/config.yaml winning key by key. */
+function planCommands(ctx: Ctx, planned: PlanOutput["commands"] = {}): RunState["commands"] {
+  const blocked = blockedCommands(loadGuardrails().permissions.deny);
+  const out: RunState["commands"] = {};
+  for (const [k, cmd] of Object.entries(planned) as [keyof RunState["commands"], string][]) {
+    const hit = cmd && blockedCommand(cmd, blocked);
+    if (hit) log(ctx, "plan", `dropped planner command ${k}: \`${cmd}\` (\`${hit}\` is blocked)`);
+    else if (cmd) out[k] = cmd;
+  }
+  return { ...out, ...ctx.wf.commands };
 }
 
 async function egmPhase(ctx: Ctx, phase: EgmPhaseT, notes?: string): Promise<void> {
@@ -431,6 +490,11 @@ async function egmPhase(ctx: Ctx, phase: EgmPhaseT, notes?: string): Promise<voi
     const details = [
       ...statuses,
       `Tasks: ${plan.tasks.length} · declined findings: ${plan.declined.length}`,
+      `Commands: ${
+        Object.entries(ctx.state.commands)
+          .map(([k, v]) => `${k}=${v}`)
+          .join(" · ") || "(none)"
+      }`,
     ];
     const repeated = blocking.some((f) => seen.has(normIssue(f.issue)));
     for (const f of blocking) seen.add(normIssue(f.issue));
@@ -503,24 +567,55 @@ function revertLocked(ctx: Ctx, cwd: string, before: string, allowed: string[]):
   return bad;
 }
 
+/**
+ * Run a project command. Agents' code runs in here (npm test runs whatever builders wrote), so it gets
+ * the agents' scrubbed env. Only an install you pinned in .factory/config.yaml gets your full env
+ * (private registries need their token).
+ */
+function runCmd(ctx: Ctx, name: keyof RunState["commands"], cwd: string) {
+  const cmd = ctx.state.commands[name] as string;
+  const pinned = name === "install" && ctx.wf.commands.install === cmd;
+  return git.sh(cmd, cwd, { env: pinned ? undefined : scrubEnv(process.env) });
+}
+
 /** Fresh worktrees have no dependencies (node_modules etc. are untracked): install before checks run. */
 function install(ctx: Ctx, cwd: string, phase: string): void {
   const cmd = ctx.state.commands.install;
   if (!cmd) return;
-  const r = git.sh(cmd, cwd);
-  // greenfield: fails until the scaffold task creates the manifest, so only log
-  if (r.code !== 0) log(ctx, phase, `install failed (\`${cmd}\`):\n${truncateTail(r.out, 2000)}`);
+  const r = runCmd(ctx, "install", cwd);
+  ctx.installFailed ??= new Set();
+  if (r.code === 0) ctx.installFailed.delete(cwd);
+  else {
+    // a new project: fails until the scaffold task creates the manifest; retried before the next checks
+    ctx.installFailed.add(cwd);
+    log(ctx, phase, `install failed (\`${cmd}\`):\n${truncateTail(r.out, 2000)}`);
+  }
 }
 
-function runChecks(ctx: Ctx, cwd: string): string[] {
+function runChecks(ctx: Ctx, cwd: string, phase: string): string[] {
+  if (ctx.installFailed?.has(cwd)) install(ctx, cwd, phase);
   const out: string[] = [];
   for (const name of ["build", "lint"] as const) {
     const cmd = ctx.state.commands[name];
     if (!cmd) continue;
-    const r = git.sh(cmd, cwd);
+    const r = runCmd(ctx, name, cwd);
     if (r.code !== 0) out.push(`${name} failed (\`${cmd}\`):\n${truncateTail(r.out)}`);
   }
   return out;
+}
+
+/** May this agent edit locked test paths? Its agent file's `canEditTests` wins; else the workflow's testBuilder. */
+const editsTests = (ctx: Ctx, phase: ImplementPhaseT, name: string) =>
+  ctx.agents.get(name)?.canEditTests ?? name === phase.testBuilder;
+
+/** Is this path one of the task's files (exact match or inside a listed folder)? */
+// ponytail: exact path or directory prefix only; task globs like src/**/*.tsx don't match, add a glob lib if planners use them
+function inFiles(file: string, files: string[]): boolean {
+  const f = file.replace(/^\.\//, "");
+  return files.some((tf) => {
+    const p = tf.replace(/^\.\//, "").replace(/\/$/, "");
+    return f === p || f.startsWith(`${p}/`);
+  });
 }
 
 async function runTask(
@@ -532,7 +627,7 @@ async function runTask(
 ): Promise<void> {
   const before = git.head(cwd);
   const files = task.files ?? [];
-  const isTest = task.agent === phase.testBuilder;
+  const isTest = editsTests(ctx, phase, task.agent);
   // Unlock only the rules that the task explicitly lists files for; revertLocked still enforces per file.
   const lockedPaths = isTest
     ? []
@@ -561,7 +656,7 @@ async function runTask(
           `You modified locked test files (now reverted): ${reverted.join(", ")}. Do not edit tests; if a test seems wrong, say so in your final text.`,
         );
     }
-    reasons.push(...runChecks(ctx, cwd));
+    reasons.push(...runChecks(ctx, cwd, phase.id));
     if (!reasons.length) break;
     const reason = reasons.join("\n\n");
     if (attempt >= phase.maxRetries) {
@@ -596,6 +691,16 @@ async function runTask(
         lockedPaths,
       },
       `task:${task.id}`,
+    );
+  }
+  // Warn (don't block) when a builder edits files its task didn't list: often fine (an import), worth a look.
+  const outside = git.changedFiles(cwd, before).filter((f) => !inFiles(f, files));
+  if (outside.length && ctx.state.build) {
+    ctx.state.build.outOfScope = { ...ctx.state.build.outOfScope, [task.id]: outside };
+    log(
+      ctx,
+      phase.id,
+      `⚠ ${task.id} ${task.agent} also changed (not in its task): ${outside.join(", ")}`,
     );
   }
   git.commitAll(cwd, `factory(${task.id}): ${task.title}`);
@@ -641,6 +746,9 @@ async function runWave(
       if (!git.mergeBranch(state.worktree, w.branch)) {
         log(ctx, phase.id, `merge conflict for task ${w.t.id}; re-running it sequentially`);
         await runTask(ctx, phase, w.t, state.worktree, planSummary);
+      } else {
+        // Its session lived in a worktree that is about to be deleted and can't be resumed from the main one.
+        delete state.sessions[`task:${w.t.id}`];
       }
     }
   } finally {
@@ -655,19 +763,36 @@ async function runWave(
   }
 }
 
+/** The task that listed this file (latest task wins); undefined → the default fixer handles it. */
+export function ownerOf(file: string | undefined, tasks: Task[]): Task | undefined {
+  if (!file) return undefined;
+  return [...tasks].reverse().find((t) => inFiles(file, t.files));
+}
+
 async function fix(
   ctx: Ctx,
   phase: ImplementPhaseT,
+  agent: string,
   prompt: string,
   message: string,
+  sessionKey?: string, // e.g. task:T3 → resume the session that built the code
 ): Promise<void> {
   const wt = ctx.state.worktree;
   const before = git.head(wt);
-  await call(ctx, phase.id, phase.fixer, {
-    prompt,
-    lockedPaths: phase.fixer === phase.testBuilder ? [] : ctx.wf.lockedPaths,
-  });
-  if (phase.fixer !== phase.testBuilder) {
+  const unlocked = editsTests(ctx, phase, agent);
+  const o = { prompt, lockedPaths: unlocked ? [] : ctx.wf.lockedPaths };
+  const resume = sessionKey ? ctx.state.sessions[sessionKey] : undefined;
+  const res = await call(ctx, phase.id, agent, { ...o, resume }, sessionKey);
+  // ponytail: any failure of a resumed call retries fresh (covers sessions from parallel worktrees, which can't resume here)
+  if (!res.ok && resume) {
+    log(
+      ctx,
+      phase.id,
+      `could not resume ${sessionKey} (${res.error ?? "error"}); fixing in a fresh session`,
+    );
+    await call(ctx, phase.id, agent, o, sessionKey);
+  }
+  if (!unlocked) {
     const reverted = revertLocked(ctx, wt, before, []);
     if (reverted.length)
       log(ctx, phase.id, `reverted fixer changes to locked files: ${reverted.join(", ")}`);
@@ -697,8 +822,10 @@ async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
   install(ctx, wt, phase.id);
 
   const testCmd = state.commands.test;
-  if (testCmd && b.baselineTestsPass === undefined) {
-    b.baselineTestsPass = git.sh(testCmd, wt).code === 0;
+  // A new project has no tests yet: leave the baseline unset so failing final tests still get fixed.
+  const emptyBase = !git.git(["ls-tree", "--name-only", state.baseRef], wt);
+  if (testCmd && b.baselineTestsPass === undefined && !emptyBase) {
+    b.baselineTestsPass = runCmd(ctx, "test", wt).code === 0;
     log(
       ctx,
       phase.id,
@@ -721,7 +848,7 @@ async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
   }
 
   if (testCmd) {
-    let r = git.sh(testCmd, wt);
+    let r = runCmd(ctx, "test", wt);
     if (r.code !== 0 && b.baselineTestsPass === false) {
       // ponytail: baseline already red, so regressions can't be told apart from old failures; per-test diffing would fix that
       log(ctx, phase.id, "tests fail, but the baseline was already failing — not auto-fixing");
@@ -731,10 +858,11 @@ async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
         await fix(
           ctx,
           phase,
+          phase.fixer,
           P.testFixPrompt(truncateTail(r.out)),
           `factory: fix tests (attempt ${i + 1})`,
         );
-        r = git.sh(testCmd, wt);
+        r = runCmd(ctx, "test", wt);
       }
       log(ctx, phase.id, `final tests ${r.code === 0 ? "pass" : "fail"}`);
       if (
@@ -760,11 +888,24 @@ async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
       if (await ctx.deps.io.confirm(msg)) return;
       throw new Paused("blocking review findings");
     }
-    await fix(
-      ctx,
-      phase,
-      P.reviewFixPrompt(blocking),
-      `factory: address review findings (round ${round + 1})`,
-    );
+    // Route each finding to the task that owns its file: that task's builder fixes it, resuming the
+    // session that wrote the code. Findings no task owns go to the default fixer in a fresh session.
+    const groups = new Map<Task | undefined, Blocking[]>();
+    for (const f of blocking) {
+      const task = ownerOf(f.file, tasks);
+      groups.set(task, [...(groups.get(task) ?? []), f]);
+    }
+    for (const [task, findings] of groups) {
+      safePoint(ctx);
+      const agent = task?.agent ?? phase.fixer;
+      await fix(
+        ctx,
+        phase,
+        agent,
+        P.reviewFixPrompt(findings),
+        `factory: address review findings (round ${round + 1}, ${task ? `${task.id} ` : ""}${agent})`,
+        task && `task:${task.id}`,
+      );
+    }
   }
 }

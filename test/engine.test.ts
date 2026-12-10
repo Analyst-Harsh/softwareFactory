@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentResult, RunAgent, RunAgentOptions } from "../src/agent.js";
-import { resumeRun, startRun, topoSort } from "../src/engine.js";
+import { ownerOf, resumeRun, startRun, topoSort } from "../src/engine.js";
 import { loadState, readArtifact, saveState } from "../src/state.js";
 import type {
   FactoryEvent,
@@ -16,6 +16,7 @@ import type {
   Verdict,
 } from "../src/types.js";
 import { headerStats, initialState, reduce } from "../src/ui/model.js";
+import { summaryLines } from "../src/usage.js";
 
 const AGENTS = [
   "requirements",
@@ -31,7 +32,6 @@ const AGENTS = [
 const WORKFLOWS: Record<string, string> = {
   feature: `
 budgetUsd: 100
-commands: { build: "true", test: "true" }
 phases:
   - { id: clarify, type: agent, agent: requirements, output: requirements.md, interactive: true }
   - { id: overview, type: agent, agent: architect, output: overview.md, inputs: [requirements.md] }
@@ -63,7 +63,7 @@ phases:
   parallel: `
 phases:
   - { id: plan, type: egm, elephant: planner, goldfish: [reviewer-a] }
-  - { id: build, type: implement, builders: [test-builder, backend-builder], parallel: true }
+  - { id: build, type: implement, builders: [test-builder, backend-builder] } # parallel is the default
 `,
 };
 
@@ -122,6 +122,10 @@ function makeRepo(): string {
   for (const [n, y] of Object.entries(WORKFLOWS))
     writeFileSync(join(dir, ".factory", "workflows", `${n}.yaml`), y);
   writeFileSync(join(dir, ".gitignore"), ".factory/runs/\n.factory/worktrees/\n");
+  writeFileSync(
+    join(dir, ".factory", "config.yaml"),
+    'commands: { build: "true", test: "true" }\n',
+  );
   writeFileSync(join(dir, "README.md"), "hello\n");
   sh(dir, "add", "-A");
   sh(dir, "commit", "-q", "-m", "init");
@@ -223,6 +227,7 @@ describe("engine", () => {
     expect(sh(repo, "rev-parse", "main")).toBe(mainHead);
     expect(existsSync(join(repo, "src", "app.js"))).toBe(false);
     expect(s.build?.baselineTestsPass).toBe(true);
+    expect(s.build?.outOfScope).toBeUndefined(); // builders stayed inside their tasks
     expect(s.costUsd).toBeGreaterThan(0);
     // goldfish task card: no full plan body, has the locked-test rule
     const card = fake.of("backend-builder")[0].prompt;
@@ -364,7 +369,8 @@ describe("engine", () => {
     pause = false;
     const r = await resumeRun(loadState(repo, s.id), { runAgent: fake.runAgent, io: fakeIO().io });
     expect(r.status).toBe("done");
-    expect(existsSync(join(r.worktree, "src", "half-done.js"))).toBe(false);
+    expect(existsSync(r.worktree)).toBe(false); // removed on success
+    expect(() => sh(repo, "cat-file", "-e", `${r.branch}:src/half-done.js`)).toThrow();
     expect(fake.of("test-builder")).toHaveLength(1);
     expect(sh(repo, "log", "--format=%s", r.branch)).toContain("factory(t3): util");
     expect(readArtifact(r, "tasks.json")).toContain('"t2"');
@@ -388,6 +394,190 @@ describe("engine", () => {
     expect(sh(repo, "show", `${s.branch}:src/util.js`)).toBe("export {};");
     expect(sh(repo, "branch", "--list", `factory/${s.id}-*`)).toBe("");
     expect(s.build?.taskIndex).toBe(3);
+    // wave sessions lived in deleted worktrees: dropped so review fixes start fresh instead of failing a resume
+    expect(s.sessions["task:t2"]).toBeUndefined();
+    expect(s.sessions["task:t1"]).toBeDefined(); // t1 ran alone in the main worktree
+    const events = readFileSync(join(repo, ".factory", "runs", s.id, "events.jsonl"), "utf8");
+    expect(events).toMatch(/"agent":"backend-builder"[^\n]*"taskId":"t3"/); // dashboard row per task
+  });
+
+  const flagged: Verdict = {
+    verdict: "changes",
+    findings: [
+      { severity: "P1", issue: "weak assertion", file: "test/app.test.js" },
+      { severity: "P0", issue: "missing readme", file: "README.md" },
+    ],
+  };
+  const reviewOnce = (_o: RunAgentOptions, n: number) => ({
+    output: n === 1 ? flagged : ({ verdict: "pass", findings: [] } as Verdict),
+  });
+  const isFix = (c: RunAgentOptions) => c.prompt.startsWith("Code reviewers raised");
+
+  it("review findings go to the owning task's builder, resuming that task's session", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent({ "code-reviewer": reviewOnce });
+    const s = await startRun(
+      { cwd: repo, requirement: "todo cli", workflow: "feature" },
+      { runAgent: fake.runAgent, io: fakeIO().io },
+    );
+    expect(s.status).toBe("done");
+    const fixes = (name: string) => fake.of(name).filter(isFix);
+    // test file → owner t1 (test-builder), unlocked, resumes t1's session
+    expect(fixes("test-builder")).toHaveLength(1);
+    expect(fixes("test-builder")[0].prompt).toContain("weak assertion");
+    expect(fixes("test-builder")[0].prompt).not.toContain("missing readme");
+    expect(fixes("test-builder")[0].lockedPaths).toEqual([]);
+    expect(fixes("test-builder")[0].resume).toBe("sess-test-builder-1");
+    expect(s.sessions["task:t1"]).toBe("sess-test-builder-2"); // the fix session is kept for next time
+    // unowned file → default fixer, fresh session
+    expect(fixes("backend-builder")).toHaveLength(1);
+    expect(fixes("backend-builder")[0].prompt).toContain("missing readme");
+    expect(fixes("backend-builder")[0].resume).toBeUndefined();
+  });
+
+  it("a fix whose session can't be resumed retries in a fresh session", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent({
+      "code-reviewer": reviewOnce,
+      "test-builder": (o) => {
+        if (isFix(o) && o.resume) return { ok: false, error: "no such session" };
+        write(o.cwd, "test/app.test.js", "// acceptance\n");
+      },
+    });
+    const s = await startRun(
+      { cwd: repo, requirement: "todo cli", workflow: "feature" },
+      { runAgent: fake.runAgent, io: fakeIO().io },
+    );
+    expect(s.status).toBe("done");
+    const fixes = fake.of("test-builder").filter(isFix);
+    expect(fixes.map((c) => c.resume)).toEqual(["sess-test-builder-1", undefined]);
+  });
+
+  it("ownerOf matches exact paths and directories, latest task wins", () => {
+    const t = (agent: string, files: string[]) =>
+      ({ id: agent, title: "", agent, deps: [], files, description: "", acceptance: [] }) as Task;
+    const tasks = [t("backend-builder", ["src/"]), t("uiux-builder", ["src/ui/Button.tsx"])];
+    expect(ownerOf("src/ui/Button.tsx", tasks)?.agent).toBe("uiux-builder");
+    expect(ownerOf("./src/api.ts", tasks)?.agent).toBe("backend-builder");
+    expect(ownerOf("docs/x.md", tasks)).toBeUndefined();
+    expect(ownerOf(undefined, tasks)).toBeUndefined();
+  });
+
+  it("canEditTests in the agent file decides who may edit tests", async () => {
+    const repo = makeRepo();
+    // backend-builder is granted tests; test-builder is explicitly denied (agent file wins over testBuilder)
+    write(
+      repo,
+      ".claude/agents/backend-builder.md",
+      "---\ntools: Read\ncanEditTests: true\n---\nB.\n",
+    );
+    write(
+      repo,
+      ".claude/agents/test-builder.md",
+      "---\ntools: Read\ncanEditTests: false\n---\nT.\n",
+    );
+    sh(repo, "commit", "-qam", "agents");
+    const fake = fakeAgent({
+      "backend-builder": (o) => {
+        if (o.prompt.includes('"id": "t2"')) write(o.cwd, "test/extra.test.js", "// by backend\n");
+        write(
+          o.cwd,
+          o.prompt.includes('"id": "t2"') ? "src/app.js" : "src/util.js",
+          "export {};\n",
+        );
+      },
+    });
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fake.runAgent, io: fakeIO().io },
+    );
+    expect(s.status).toBe("done");
+    expect(fake.of("backend-builder")[0].lockedPaths).toEqual([]);
+    expect(fake.of("test-builder")[0].lockedPaths).not.toEqual([]);
+    expect(sh(repo, "show", `${s.branch}:test/extra.test.js`)).toBe("// by backend");
+  });
+
+  it("edits outside a task's files are warned about, not blocked", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent({
+      "backend-builder": (o) => {
+        const t2 = o.prompt.includes('"id": "t2"');
+        write(o.cwd, t2 ? "src/app.js" : "src/util.js", "export {};\n");
+        if (t2) write(o.cwd, "docs/notes.md", "drift\n");
+      },
+    });
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fake.runAgent, io: fakeIO().io },
+    );
+    expect(s.status).toBe("done");
+    expect(s.build?.outOfScope).toEqual({ t2: ["docs/notes.md"] });
+    expect(sh(repo, "show", `${s.branch}:docs/notes.md`)).toBe("drift"); // kept, just flagged
+    const events = readFileSync(join(repo, ".factory", "runs", s.id, "events.jsonl"), "utf8");
+    expect(events).toContain("t2 backend-builder also changed (not in its task): docs/notes.md");
+  });
+
+  it("planner commands fill what config.yaml doesn't pin; blocked ones are dropped; shown at the gate", async () => {
+    const repo = makeRepo();
+    write(repo, ".factory/config.yaml", 'commands: { test: "true" }\n');
+    sh(repo, "add", "-A");
+    sh(repo, "commit", "-q", "-m", "pin test");
+    const planned = { install: "true", build: "true", lint: "aws s3 ls", test: "npm test" };
+    const fake = fakeAgent({
+      planner: () => ({
+        output: { summary: "s", body: "B", tasks: [], declined: [], commands: planned },
+      }),
+    });
+    const { io, gates } = fakeIO();
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "plan" },
+      { runAgent: fake.runAgent, io },
+    );
+    expect(s.commands).toEqual({ install: "true", build: "true", test: "true" }); // test pinned, lint blocked
+    expect(gates[0].details?.join("\n")).toContain(
+      "Commands: install=true · build=true · test=true",
+    );
+  });
+
+  it("run in an empty folder sets up git itself, ignoring runtime folders locally", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "factory-empty-"));
+    tmps.push(dir);
+    const id = {
+      GIT_AUTHOR_NAME: "T",
+      GIT_AUTHOR_EMAIL: "t@e",
+      GIT_COMMITTER_NAME: "T",
+      GIT_COMMITTER_EMAIL: "t@e",
+    };
+    Object.assign(process.env, id);
+    try {
+      const s = await startRun(
+        { cwd: dir, requirement: "x", workflow: "feature" }, // built-in workflow and agents
+        { runAgent: fakeAgent().runAgent, io: fakeIO({ pause: () => true }).io },
+      );
+      expect(s.status).toBe("paused");
+    } finally {
+      for (const k of Object.keys(id)) delete process.env[k];
+    }
+    expect(sh(dir, "log", "--format=%s")).toBe("chore: initial commit");
+    expect(readFileSync(join(dir, ".git", "info", "exclude"), "utf8")).toContain(".factory/runs/");
+    expect(existsSync(join(dir, ".gitignore"))).toBe(false);
+  });
+
+  it("a folder with files but no history: asks first and stops on no", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "factory-nohist-"));
+    tmps.push(dir);
+    mkdirSync(join(dir, ".claude", "agents"), { recursive: true });
+    for (const a of AGENTS)
+      writeFileSync(join(dir, ".claude", "agents", `${a}.md`), `---\ntools: Read\n---\n${a}\n`);
+    mkdirSync(join(dir, ".factory", "workflows"), { recursive: true });
+    writeFileSync(join(dir, ".factory", "workflows", "plan.yaml"), WORKFLOWS.plan);
+    await expect(
+      startRun(
+        { cwd: dir, requirement: "x", workflow: "plan" },
+        { runAgent: fakeAgent().runAgent, io: fakeIO({ confirm: false }).io },
+      ),
+    ).rejects.toThrow(/needs a git repository/);
+    expect(existsSync(join(dir, ".git"))).toBe(false);
   });
 
   it("topoSort is stable and tolerates cycles", () => {
@@ -517,5 +707,76 @@ describe("engine token totals", () => {
     const r = await resumeRun(loadState(repo, id), { runAgent, io });
     expect(r.status).toBe("done");
     expect((loadState(repo, id) as unknown as WithTokens).tokens).toEqual(tok(400, 100, 0, 0));
+  });
+});
+
+describe("cleanup on success", () => {
+  it("AC-1: a done run removes its worktree but keeps the branch and records it", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent();
+    const { io } = fakeIO();
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fake.runAgent, io },
+    );
+    expect(s.status).toBe("done");
+    expect(existsSync(s.worktree)).toBe(false);
+    expect(sh(repo, "worktree", "list", "--porcelain")).not.toContain(s.worktree);
+    expect(sh(repo, "rev-parse", s.branch)).toBe(s.build?.lastTaskCommit);
+    expect(loadState(repo, s.id).worktreeRemoved).toBe(true);
+    const events = readFileSync(join(repo, ".factory", "runs", s.id, "events.jsonl"), "utf8");
+    const end = events.split("\n").find((l) => l.includes('"run_end"')) ?? "";
+    expect(end).toContain('"worktreeRemoved":true');
+  });
+
+  it("AC-2: a done run with uncommitted changes keeps its worktree and says why", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent({
+      architect: (o, n) => {
+        write(o.cwd, "scratch.txt", "x");
+        return { output: { summary: `overview ${n}`, body: `# Overview v${n}` } };
+      },
+    });
+    const { io } = fakeIO();
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "overview" },
+      { runAgent: fake.runAgent, io },
+    );
+    expect(s.status).toBe("done");
+    expect(existsSync(s.worktree)).toBe(true);
+    expect(s.worktreeRemoved).toBeFalsy();
+    expect(s.note).toMatch(/uncommitted changes/);
+    const text = summaryLines(s).join("\n");
+    expect(text).toMatch(/uncommitted changes/);
+    expect(text).toContain(s.worktree);
+  });
+
+  it("AC-3: a paused run keeps its worktree and branch", async () => {
+    const repo = makeRepo();
+    const { io } = fakeIO({ gates: [{ action: "quit" }] });
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "overview" },
+      { runAgent: fakeAgent().runAgent, io },
+    );
+    expect(s.status).toBe("paused");
+    expect(existsSync(s.worktree)).toBe(true);
+    expect(() => sh(repo, "rev-parse", "--verify", `refs/heads/${s.branch}`)).not.toThrow();
+  });
+
+  it("AC-3: a failed run keeps its worktree and branch", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent({
+      architect: () => {
+        throw new Error("boom");
+      },
+    });
+    const { io } = fakeIO();
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "overview" },
+      { runAgent: fake.runAgent, io },
+    );
+    expect(s.status).toBe("failed");
+    expect(existsSync(s.worktree)).toBe(true);
+    expect(() => sh(repo, "rev-parse", "--verify", `refs/heads/${s.branch}`)).not.toThrow();
   });
 });

@@ -1,30 +1,32 @@
-# Project rules
+# softwareFactory: rules for working on this repo
 
-> softwareFactory agents (planner, builders, reviewers) read this file on every run, as does Claude Code.
-> Keep it short and true. Replace the placeholders below with your project's real conventions.
+A TypeScript CLI (`factory`) that runs Claude Agent SDK agents through a dev workflow:
+clarify → overview → plan (Elephant-Goldfish) → build in git worktrees → the user merges.
 
 ## Stack
-- Language / runtime: <e.g. TypeScript on Node 22>
-- Framework: <e.g. Express, Next.js, FastAPI>
-- Package manager: <e.g. npm, pnpm, uv>
+- TypeScript (ESM) on Node ≥ 22, Claude Agent SDK, Ink for the dashboard, zod + yaml for config.
+- pnpm via corepack (`corepack enable` once). Never use npm here: it would create a package-lock.json.
 
 ## Commands
-- Install: `<npm ci>`
-- Build: `<npm run build>`
-- Lint: `<npm run lint>`
-- Test: `<npm test>`
+- Install: `pnpm install`
+- Build: `pnpm build` (tsup → dist/cli.js)
+- Lint: `pnpm lint` (Biome; `npx biome check --write src test` fixes formatting)
+- Test: `pnpm test` (vitest). Typecheck: `pnpm typecheck`
+- Run from source: `pnpm dev run "..."`
 
-## Coding conventions
-- <Naming: e.g. camelCase functions, PascalCase types, kebab-case files>
-- <Error handling: e.g. throw typed errors, map to HTTP status in one middleware>
-- <Logging: e.g. use src/lib/logger.ts, never console.log in app code>
-- <Formatting is enforced by the linter; do not hand-format>
+## Layout
+- This repo is laid out like a project that uses the factory: the built-ins sit where a project's overrides would.
+  - `.claude/agents/*.md`: built-in agents (published).
+  - `.claude/guardrails.json`: deny rules + sandbox for every factory agent (published).
+  - `.claude/settings.json`: the same deny rules for sessions in this repo (not published; a test keeps the lists equal).
+  - `.factory/workflows/*.yaml`: built-in workflows (published). They hold phases and budget only.
+- `src/engine.ts` is the orchestrator, `src/agent.ts` the only place that calls the SDK, and `src/config.ts` does all loading.
+- Settings for a project live only in its `.factory/config.yaml` (`SettingsSchema`).
 
 ## Rules
-- Never commit secrets. Read them from environment variables; list new names in `.env.example`.
-- Keep changes small and focused on the task. No drive-by refactors.
-- Reuse existing helpers before adding new code or dependencies.
-- Tests live in `tests/`. Only the test builder edits them.
-- Validate all input at trust boundaries (HTTP, CLI args, files, external APIs).
-
-See `.factory/project.md` for the project map (stack, layout, commands).
+- Keep it lean: delete before adding, no new dependencies or files unless needed.
+- Let agents decide what they can work out (like a project's commands). Keep safety deterministic in code:
+  test locking, guardrails, the scrubbed env, the sandbox, budgets, worktrees.
+- Tests never call the real SDK: use `setQueryImpl` or a fake `runAgent`, and real git in temp folders.
+- Update README.md and docs/WALKTHROUGH.md when behaviour or layout changes.
+- No commits unless the user asks.

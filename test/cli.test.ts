@@ -1,5 +1,13 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -23,7 +31,13 @@ afterEach(() => {
 
 function setup(
   id: string,
-  opts: { tokens?: Tokens; events?: string[]; costUsd?: number } = {},
+  opts: {
+    tokens?: Tokens;
+    events?: string[];
+    costUsd?: number;
+    status?: string;
+    worktreeRemoved?: boolean;
+  } = {},
 ): { tmp: string; runDir: string } {
   const tmp = mkdtempSync(join(tmpdir(), "factory-cli-"));
   dirs.push(tmp);
@@ -41,7 +55,7 @@ function setup(
     id,
     workflow: "feature",
     requirement: "req",
-    status: "done",
+    status: opts.status ?? "done",
     createdAt: new Date().toISOString(),
     repoRoot: tmp,
     worktree: join(tmp, ".factory", "worktrees", id),
@@ -54,14 +68,32 @@ function setup(
     commands: {},
     gateDetails: {},
   };
+  if (opts.worktreeRemoved !== undefined) state.worktreeRemoved = opts.worktreeRemoved;
   if (opts.tokens) state.tokens = opts.tokens;
   writeFileSync(join(runDir, "state.json"), JSON.stringify(state, null, 2));
   if (opts.events) writeFileSync(join(runDir, "events.jsonl"), `${opts.events.join("\n")}\n`);
   return { tmp, runDir };
 }
 
-function run(tmp: string, ...args: string[]) {
-  const r = spawnSync(process.execPath, [TSX, CLI, "status", ...args], {
+const GIT_ID = ["-c", "user.name=t", "-c", "user.email=t@t"];
+
+/** Create branch factory/<id>: at HEAD, or `ahead` commits ahead of HEAD (without touching HEAD). */
+function makeBranch(tmp: string, id: string, ahead = 0) {
+  const git = (...a: string[]) => execFileSync("git", a, { cwd: tmp, encoding: "utf8" }).trim();
+  let tip = git("rev-parse", "HEAD");
+  const tree = git("rev-parse", "HEAD^{tree}");
+  for (let i = 0; i < ahead; i++)
+    tip = git(...GIT_ID, "commit-tree", tree, "-p", tip, "-m", `c${i}`);
+  git("branch", `factory/${id}`, tip);
+}
+
+const branchExists = (tmp: string, id: string) =>
+  spawnSync("git", ["rev-parse", "--verify", "-q", `refs/heads/factory/${id}`], { cwd: tmp })
+    .status === 0;
+const recordExists = (tmp: string, id: string) => existsSync(join(tmp, ".factory", "runs", id));
+
+function cli(tmp: string, sub: string, ...args: string[]) {
+  const r = spawnSync(process.execPath, [TSX, CLI, sub, ...args], {
     cwd: tmp,
     encoding: "utf8",
   });
@@ -86,7 +118,7 @@ describe("factory status CLI", () => {
     () => {
       const id = "r1";
       const { tmp } = setup(id, { tokens: tk(1_000_000, 234_567) });
-      const r = run(tmp);
+      const r = cli(tmp, "status");
       expect(r.status).toBe(0);
       const all = rows(r.stdout);
       const header = all.find((c) => c[0] === "id");
@@ -117,7 +149,7 @@ describe("factory status CLI", () => {
           end(id, "builder", tk(300, 20), 0.75),
         ],
       });
-      const r = run(tmp, id);
+      const r = cli(tmp, "status", id);
       expect(r.status).toBe(0);
       expect(r.stderr).not.toMatch(/warning/);
       const all = rows(r.stdout);
@@ -140,10 +172,10 @@ describe("factory status CLI", () => {
     () => {
       const id = "r3";
       const { tmp } = setup(id, { events: [end(id, "planner", undefined, 0.4)] });
-      const listing = run(tmp);
+      const listing = cli(tmp, "status");
       expect(listing.status).toBe(0);
       expect(rows(listing.stdout).find((c) => c[0] === id)).toContain("—");
-      const r = run(tmp, id);
+      const r = cli(tmp, "status", id);
       expect(r.status).toBe(0);
       expect(rows(r.stdout).some((c) => c.join(" ") === "planner 1 0 0 $0.40")).toBe(true);
     },
@@ -163,7 +195,7 @@ describe("factory status CLI", () => {
           end(id, "builder", tk(200, 80), 1.25),
         ],
       });
-      const r = run(tmp, id);
+      const r = cli(tmp, "status", id);
       expect(r.status).toBe(0);
       expect(r.stderr).toContain("skipped 2");
       const all = rows(r.stdout).map((c) => c.join(" "));
@@ -179,7 +211,7 @@ describe("factory status CLI", () => {
     () => {
       const id = "r5";
       const { tmp } = setup(id);
-      const r = run(tmp, id);
+      const r = cli(tmp, "status", id);
       expect(r.status).toBe(0);
       const iRun = r.stdout.indexOf(id);
       const iMsg = r.stdout.indexOf(`No agent events recorded for run ${id}.`);
@@ -196,7 +228,7 @@ describe("factory status CLI", () => {
       const { tmp } = setup(id, {
         events: [line(id, "run_start", undefined, {}), line(id, "phase_start", "planner", {})],
       });
-      const r = run(tmp, id);
+      const r = cli(tmp, "status", id);
       expect(r.status).toBe(0);
       expect(r.stdout).toContain(`No agent events recorded for run ${id}.`);
     },
@@ -217,9 +249,127 @@ describe("factory status CLI", () => {
         events: readFileSync(join(runDir, "events.jsonl"), "utf8"),
       });
       const before = snap();
-      const r = run(tmp, id);
+      const r = cli(tmp, "status", id);
       expect(r.status).toBe(0);
       expect(snap()).toEqual(before);
+    },
+    TIMEOUT,
+  );
+});
+
+describe("factory status worktree column", () => {
+  it(
+    "AC-5: worktreeRemoved run shows (removed) and not the worktree path",
+    () => {
+      const id = "w1";
+      const { tmp } = setup(id, { worktreeRemoved: true });
+      const r = cli(tmp, "status");
+      expect(r.status).toBe(0);
+      const row = r.stdout.split("\n").find((l) => l.includes(id));
+      expect(row).toBeDefined();
+      expect(row).toContain("(removed)");
+      expect(r.stdout).not.toContain(join(".factory", "worktrees", id));
+    },
+    TIMEOUT,
+  );
+});
+
+describe("factory clean CLI", () => {
+  const lineWith = (out: string, ...words: string[]) =>
+    out.split("\n").find((l) => words.every((w) => l.includes(w)));
+
+  it(
+    "AC-19a: no runs prints Nothing to clean. and exits 0",
+    () => {
+      const { tmp } = setup("x1");
+      rmSync(join(tmp, ".factory", "runs"), { recursive: true, force: true });
+      const r = cli(tmp, "clean");
+      expect(r.status).toBe(0);
+      expect(r.stdout).toContain("Nothing to clean.");
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "AC-19b: merged failed run has branch and record removed",
+    () => {
+      const id = "c1";
+      const { tmp } = setup(id, { status: "failed" });
+      makeBranch(tmp, id);
+      const r = cli(tmp, "clean");
+      expect(r.status).toBe(0);
+      expect(lineWith(r.stdout, id, "removed", "branch", "record")).toBeDefined();
+      expect(branchExists(tmp, id)).toBe(false);
+      expect(recordExists(tmp, id)).toBe(false);
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "AC-11: unmerged failed run is skipped without a TTY and kept",
+    () => {
+      const id = "c2";
+      const { tmp } = setup(id, { status: "failed" });
+      makeBranch(tmp, id, 1);
+      const r = cli(tmp, "clean");
+      expect(r.status).toBe(0);
+      expect(lineWith(r.stdout, id, "skipped", "unmerged")).toBeDefined();
+      expect(branchExists(tmp, id)).toBe(true);
+      expect(recordExists(tmp, id)).toBe(true);
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "AC-13: clean --yes removes an unmerged failed run",
+    () => {
+      const id = "c3";
+      const { tmp } = setup(id, { status: "failed" });
+      makeBranch(tmp, id, 1);
+      const r = cli(tmp, "clean", "--yes");
+      expect(r.status).toBe(0);
+      expect(branchExists(tmp, id)).toBe(false);
+      expect(recordExists(tmp, id)).toBe(false);
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "AC-16: clean <id> on a paused run fails and mentions --all",
+    () => {
+      const id = "c4";
+      const { tmp } = setup(id, { status: "paused" });
+      makeBranch(tmp, id);
+      const r = cli(tmp, "clean", id);
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain("--all");
+      expect(recordExists(tmp, id)).toBe(true);
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "AC-17: clean with an unknown id fails with an error on stderr",
+    () => {
+      const { tmp } = setup("c5", { status: "failed" });
+      const r = cli(tmp, "clean", "ffffff");
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain("ffffff");
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "AC-9: clean without id skips a paused run with a use --all hint and keeps it",
+    () => {
+      const id = "c6";
+      const { tmp } = setup(id, { status: "paused" });
+      makeBranch(tmp, id);
+      const r = cli(tmp, "clean");
+      expect(r.status).toBe(0);
+      expect(lineWith(r.stdout, id, "skipped", "use --all")).toBeDefined();
+      expect(recordExists(tmp, id)).toBe(true);
+      expect(branchExists(tmp, id)).toBe(true);
     },
     TIMEOUT,
   );

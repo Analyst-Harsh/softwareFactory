@@ -1,4 +1,4 @@
-import type { TokenUsage } from "./types.js";
+import type { RunState, TokenUsage } from "./types.js";
 import { fmtCost, fmtTokens, NONE } from "./ui/theme.js";
 
 export const ZERO_TOKENS: TokenUsage = Object.freeze({
@@ -120,4 +120,22 @@ export function runTokensCell(t?: unknown): string {
 export function tokenSummary(t?: unknown): string {
   if (!isObj(t)) return NONE;
   return `${fmtTokens(tokensTotal(t))} (in ${fmtTokens(tokensIn(t))} / out ${fmtTokens(tokensOut(t))})`;
+}
+
+export function summaryLines(s: RunState): string[] {
+  const review = `  review:   git diff ${s.baseRef.slice(0, 12)}...${s.branch}`;
+  if (s.status === "done") {
+    return [
+      `  branch:   ${s.branch}  ready to review`,
+      review,
+      s.worktreeRemoved
+        ? "  worktree: removed"
+        : `  worktree: ${s.worktree}${s.note ? `  (${s.note})` : ""}`,
+    ];
+  }
+  return [`  branch:   ${s.branch}`, `  worktree: ${s.worktree}`, review];
+}
+
+export function worktreeCell(s: RunState): string {
+  return s.worktreeRemoved ? "(removed)" : s.worktree;
 }

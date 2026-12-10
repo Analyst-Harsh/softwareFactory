@@ -77,7 +77,8 @@ export const guiPage = `<!DOCTYPE html>
       if (d.round) p.round = d.round + (d.maxRounds ? "/" + d.maxRounds : "");
     }
     if (e.agent && ["agent_start", "tool_use", "agent_text", "agent_end", "review"].indexOf(e.type) >= 0) {
-      var a = S.agents[e.agent] || (S.agents[e.agent] = { name: e.agent, cost: 0, status: "running", act: "" });
+      var key = d.taskId ? e.agent + " \u00b7 " + d.taskId : e.agent;
+      var a = S.agents[key] || (S.agents[key] = { name: key, cost: 0, status: "running", act: "" });
       if (d.role) a.role = d.role;
       a.ts = e.ts;
       if (e.type === "agent_start") { a.status = "running"; a.act = "starting\\u2026"; }

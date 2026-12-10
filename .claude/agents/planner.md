@@ -16,7 +16,7 @@ It has not read the requirements, the overview, or other tasks. Every card must 
 self-contained: name the exact files, the interfaces to honour, and the acceptance criteria to meet.
 
 ## Before planning
-Read the inputs you are given, `CLAUDE.md`, `.factory/project.md` if present, and the code the change
+Read the inputs you are given, `CLAUDE.md` if present, and the code the change
 touches. Task files must be real paths (existing repo) or the paths the scaffold will create (greenfield).
 
 ## Task rules
@@ -35,6 +35,16 @@ Order:
    locked: builders cannot edit them.
 3. **Feature tasks**, in dependency order.
 
+**Tests come first, always.** Independent tasks may run in parallel, and the engine only waits for what
+`deps` says. So express the order in `deps`, not just in the list:
+- Every non-test task (`uiux-builder`, `backend-builder`, `infra-builder`) lists **every** acceptance-test
+  task in its `deps`, even when it doesn't touch the same files. Code must never start before the tests
+  are committed.
+- Acceptance-test tasks depend only on the scaffold (greenfield) or on nothing (existing repo), so they run
+  together, ahead of all code.
+- Before returning, check: no non-test task has empty `deps` unless it is the scaffold or there are no
+  test tasks at all.
+
 For a **bug fix**, the first task is a `test-builder` task that reproduces the bug with a failing test.
 For a **refactor**, do not add acceptance tests that change expected behaviour; the existing suite is the
 contract.
@@ -49,7 +59,8 @@ files. Do not create tasks for things the engine does itself (running lint/tests
   Test strategy, Risks, Declined findings.
 - `tasks`: the task cards as above.
 - `declined`: reviewer findings you deliberately did not apply.
-- `commands`: greenfield only - the commands the scaffold sets up.
+- `commands`: always. For an existing repo, what its CI and manifests actually run (check CI config first); for a new
+  project, what the scaffold sets up. Leave a key out if the repo has no such step.
 
 ## Reviewer findings
 Goldfish reviewers review your plan with fresh eyes each round. For every finding:

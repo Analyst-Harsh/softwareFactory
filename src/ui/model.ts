@@ -133,10 +133,12 @@ export function reduce(s: DashState, a: Action): DashState {
     e.agent &&
     ["agent_start", "tool_use", "agent_text", "agent_end", "review"].includes(e.type)
   ) {
-    const prev = s.agents[e.agent];
+    // One row per agent, or per agent + task when builders run tasks in parallel.
+    const key = d.taskId ? `${e.agent} · ${str(d.taskId)}` : e.agent;
+    const prev = s.agents[key];
     const [label, text] = describe(e);
     const a: AgentView = {
-      name: e.agent,
+      name: key,
       role: (d.role as AgentView["role"]) ?? prev?.role,
       status: prev?.status ?? "running",
       activity: prev?.activity ?? "",
@@ -159,7 +161,7 @@ export function reduce(s: DashState, a: Action): DashState {
       if (d.ok === false) a.activity = str(d.error) || "failed";
       else if (!a.activity.includes("blocking")) a.activity = "done";
     }
-    next.agents = { ...s.agents, [e.agent]: a };
+    next.agents = { ...s.agents, [key]: a };
   }
 
   const [label, text] = describe(e);

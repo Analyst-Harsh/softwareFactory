@@ -1,16 +1,18 @@
 import { describe, expect, it } from "vitest";
-import type { TokenUsage } from "../src/types.js";
+import type { RunState, TokenUsage } from "../src/types.js";
 import { fmtTokens, NONE } from "../src/ui/theme.js";
 import {
   addTokens,
   agentBreakdown,
   breakdownTable,
   runTokensCell,
+  summaryLines,
   tokenSummary,
   tokensFromUsage,
   tokensIn,
   tokensOut,
   tokensTotal,
+  worktreeCell,
 } from "../src/usage.js";
 
 const tok = (
@@ -231,5 +233,57 @@ describe("tokenSummary", () => {
 
   it("AC-10: shows total with in/out split", () => {
     expect(tokenSummary(tok(30000, 5100, 5000, 5100))).toBe("45.2k (in 40.1k / out 5.1k)");
+  });
+});
+
+describe("run summary and worktree cell", () => {
+  const WT = "/repo/.factory/worktrees/abc123";
+  const base = (over: Partial<RunState> = {}): RunState =>
+    ({
+      id: "abc123",
+      workflow: "build",
+      requirement: "x",
+      status: "done",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      repoRoot: "/repo",
+      worktree: WT,
+      branch: "factory/abc123",
+      baseRef: "a".repeat(40),
+      phaseIndex: 0,
+      sessions: {},
+      artifacts: {},
+      costUsd: 0,
+      commands: {},
+      gateDetails: {},
+      ...over,
+    }) as RunState;
+
+  it("AC-4: done + removed worktree shows branch, review diff and 'removed'", () => {
+    const lines = summaryLines(base({ worktreeRemoved: true }));
+    expect(lines).toContain("  branch:   factory/abc123  ready to review");
+    expect(lines).toContain("  review:   git diff aaaaaaaaaaaa...factory/abc123");
+    expect(lines).toContain("  worktree: removed");
+    expect(lines.some((l) => l.includes(WT))).toBe(false);
+  });
+
+  it("AC-4: done + kept worktree shows its path and the note", () => {
+    const note = "worktree kept: it has uncommitted changes";
+    const lines = summaryLines(base({ note }));
+    const wt = lines.find((l) => l.startsWith("  worktree:")) ?? "";
+    expect(wt).toContain(WT);
+    expect(lines.join("\n")).toContain("uncommitted changes");
+  });
+
+  it("AC-4: paused run shows branch (not ready), worktree path and review line", () => {
+    const lines = summaryLines(base({ status: "paused" }));
+    expect(lines).toContain("  branch:   factory/abc123");
+    expect(lines.join("\n")).not.toContain("ready to review");
+    expect(lines).toContain(`  worktree: ${WT}`);
+    expect(lines).toContain("  review:   git diff aaaaaaaaaaaa...factory/abc123");
+  });
+
+  it("AC-5: worktreeCell is '(removed)' or the path", () => {
+    expect(worktreeCell(base({ worktreeRemoved: true }))).toBe("(removed)");
+    expect(worktreeCell(base())).toBe(WT);
   });
 });

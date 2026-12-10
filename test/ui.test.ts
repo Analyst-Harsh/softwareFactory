@@ -76,6 +76,21 @@ describe("dashboard reducer", () => {
     expect(visibleAgents(s).length).toBe(2);
   });
 
+  it("parallel tasks of the same builder get their own rows", () => {
+    const b = (type: FactoryEvent["type"], taskId: string, data = {}) =>
+      ev(type, { agent: "backend-builder", data: { taskId, ...data } });
+    let s = reduce(init, b("agent_start", "T2"));
+    s = reduce(s, b("agent_start", "T3"));
+    s = reduce(s, b("tool_use", "T3", { tool: "Edit", summary: "src/util.js" }));
+    s = reduce(s, b("agent_end", "T2", { ok: true, costUsd: 0.1 }));
+    expect(s.agents["backend-builder · T2"]).toMatchObject({ status: "done", activity: "done" });
+    expect(s.agents["backend-builder · T3"]).toMatchObject({
+      status: "running",
+      activity: "Edit src/util.js",
+    });
+    expect(visibleAgents(s)[0].name).toBe("backend-builder · T3"); // running first
+  });
+
   it("caps the log and handles pause", () => {
     let s = init;
     for (let i = 0; i < LOG_CAP + 50; i++) s = reduce(s, ev("log", { data: { message: `m${i}` } }));

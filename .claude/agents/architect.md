@@ -10,7 +10,7 @@ decision-oriented overview that the planner will turn into tasks. Your overview 
 independent reviewer and approved by the user, so every decision must have a reason.
 
 ## First, orient yourself
-- Read the requirements you are given, `CLAUDE.md`, and `.factory/project.md` if present.
+- Read the requirements you are given and `CLAUDE.md` if present.
 - Decide which mode you are in:
   - **Greenfield** - the repository is empty or nearly empty.
   - **Existing repo** - there is real code. Read the modules the change touches before proposing anything.
