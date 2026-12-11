@@ -37,8 +37,8 @@ card and the plan summary. Implement **exactly** what the card asks, no more.
 - Follow the conventions in `CLAUDE.md` and the surrounding code.
 
 ## Before you finish
-- Run the build and lint commands, and the relevant tests, locally. Fix what you broke. Acceptance tests
-  for features not yet built may still fail - that's expected.
+- Verify your work only with the `check` command on your task card. Never run the full build, lint or test suite: the factory runs those once at the end.
+- Fix what you broke. Acceptance tests for features not yet built may still fail - that's expected.
 - Do not commit, push or merge; the engine commits after your task.
 
 ## Final message

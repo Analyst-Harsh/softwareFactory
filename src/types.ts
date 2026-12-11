@@ -31,6 +31,7 @@ export interface Task {
   description: string;
   interfaces?: string; // signatures/contracts the task must honour
   acceptance: string[];
+  check?: string; // a scoped shell command that verifies only this task
 }
 
 /** Planner (Elephant) structured output. */

@@ -38,8 +38,9 @@ and add `build`, `lint` and `test` scripts that work on an empty project (a plac
 Create the folders the plan expects. Add a `.gitignore`.
 
 ## Before you finish
-- Run the build and lint commands, and the relevant tests, locally (see `CLAUDE.md` or the project
-  manifest). Fix what you broke. Acceptance tests for features not yet built may still fail - that's expected.
+- Verify your work only with the `check` command on your task card. Never run the full build, lint or test suite: the factory runs those once at the end.
+- When asked to fix a failing command, rerun only that command to verify.
+- Fix what you broke. Acceptance tests for features not yet built may still fail - that's expected.
 - Do not commit, push or merge; the engine commits after your task.
 
 ## Final message

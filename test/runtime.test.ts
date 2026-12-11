@@ -1,11 +1,20 @@
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Options, PermissionResult, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { afterEach, describe, expect, it } from "vitest";
-import { runAgent, setQueryImpl } from "../src/agent.js";
+import { runAgent, scrubEnv, setQueryImpl } from "../src/agent.js";
 import { DEFAULT_LOCKED_PATHS, isLockedPath, parseAgentFile } from "../src/config.js";
-import { changedFiles, commitAll, git, hasCommits, mergeBranch, resetHard } from "../src/git.js";
+import {
+  changedFiles,
+  commitAll,
+  git,
+  hasCommits,
+  mergeBranch,
+  resetHard,
+  sh,
+} from "../src/git.js";
 import {
   appendEvent,
   artifactPath,
@@ -490,5 +499,62 @@ describe("config helpers", () => {
     expect(isLockedPath("src/a.spec.tsx", rules)).toBe(true);
     expect(isLockedPath("./jest.config.js", rules)).toBe(true);
     expect(isLockedPath("src/a.ts", rules)).toBe(false);
+  });
+});
+
+describe("async sh", () => {
+  it("AC-17: does not block the event loop while a command runs", async () => {
+    const dir = tmp();
+    const order: string[] = [];
+    const p = sh("sleep 1; echo done", dir);
+    setTimeout(() => order.push("timer"), 50);
+    const r = await p;
+    order.push("cmd");
+    expect(order).toEqual(["timer", "cmd"]);
+    expect(r.out).toContain("done");
+  });
+
+  it("AC-18: returns the exit code and both stdout and stderr", async () => {
+    const r = await sh("echo out; echo err 1>&2; exit 3", tmp());
+    expect(r.code).toBe(3);
+    expect(r.out).toContain("out");
+    expect(r.out).toContain("err");
+  });
+
+  it("AC-18: an unknown command gives a non-zero code and does not throw", async () => {
+    const r = await sh("definitely-not-a-command-xyz", tmp());
+    expect(r.code).not.toBe(0);
+  });
+
+  it("AC-18: runs with the given scrubbed env", async () => {
+    const env = scrubEnv({ ...process.env, FAKE_SECRET: "shh" });
+    const r = await sh('echo -n "$FAKE_SECRET"', tmp(), { env });
+    expect(r.out).not.toContain("shh");
+  });
+
+  it("AC-18: a non-existent cwd resolves with a non-zero code", async () => {
+    const r = await sh("echo hi", join(tmp(), "missing"));
+    expect(r.code).not.toBe(0);
+  });
+
+  it("a hard exit kills a running command and its children", async () => {
+    const dir = tmp();
+    const pidFile = join(dir, "pid");
+    const gitTs = new URL("../src/git.ts", import.meta.url).href;
+    const script = `const { sh } = await import(${JSON.stringify(gitTs)});
+sh(${JSON.stringify(`sleep 30 & echo $! > ${pidFile}; wait`)}, ${JSON.stringify(dir)});
+await new Promise((r) => setTimeout(r, 1000));
+process.exit(0);`;
+    const r = spawnSync(
+      process.execPath,
+      ["--import", "tsx", "--input-type=module", "-e", script],
+      {
+        encoding: "utf8",
+      },
+    );
+    expect(r.status, r.stderr).toBe(0);
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    await new Promise((res) => setTimeout(res, 200));
+    expect(() => process.kill(pid, 0)).toThrow();
   });
 });

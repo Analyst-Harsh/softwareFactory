@@ -1,24 +1,53 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 const MAX_BUFFER = 64 * 1024 * 1024;
 
-/** bash -lc, stdout+stderr combined, never throws. `env` defaults to this process's env. */
+// Each command runs in its own process group, so a hard exit (second Ctrl-C) can kill it with all its children.
+const live = new Set<number>();
+process.on("exit", () => {
+  for (const pid of live) {
+    try {
+      process.kill(-pid, "SIGTERM");
+    } catch {}
+  }
+});
+
+/** bash -lc, stdout+stderr combined (last MAX_BUFFER chars), never rejects. `env` defaults to this process's env. */
 export function sh(
   cmd: string,
   cwd: string,
-  opts: { timeoutMs?: number; env?: Record<string, string> } = {},
-): { code: number; out: string } {
-  const r = spawnSync("bash", ["-lc", cmd], {
-    cwd,
-    env: opts.env,
-    encoding: "utf8",
-    timeout: opts.timeoutMs,
-    maxBuffer: MAX_BUFFER,
+  opts: { env?: Record<string, string> } = {},
+): Promise<{ code: number; out: string }> {
+  return new Promise((resolvePromise) => {
+    let out = "";
+    let done = false;
+    let pid: number | undefined;
+    const finish = (code: number, extra = "") => {
+      if (done) return;
+      done = true;
+      if (pid) live.delete(pid);
+      resolvePromise({ code, out: out + extra });
+    };
+    const append = (chunk: string) => {
+      out += chunk;
+      if (out.length > MAX_BUFFER) out = out.slice(-MAX_BUFFER);
+    };
+    try {
+      const child = spawn("bash", ["-lc", cmd], { cwd, env: opts.env, detached: true });
+      pid = child.pid;
+      if (pid) live.add(pid);
+      for (const s of [child.stdout, child.stderr]) {
+        s?.setEncoding("utf8");
+        s?.on("data", append);
+      }
+      child.on("error", (e) => finish(1, `\n${e.message}`));
+      child.on("close", (code) => finish(code ?? 1));
+    } catch (e) {
+      finish(1, `\n${(e as Error).message}`);
+    }
   });
-  const out = `${r.stdout ?? ""}${r.stderr ?? ""}${r.error ? `\n${r.error.message}` : ""}`;
-  return { code: r.status ?? 1, out };
 }
 
 function run(args: string[], cwd: string) {

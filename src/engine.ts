@@ -170,11 +170,11 @@ function safePoint(ctx: Ctx): void {
   if (ctx.deps.io.pauseRequested()) throw new Paused("paused by user");
 }
 
-/** Elephant = long-context planner; goldfish = every fresh-context agent (reviewers, builders). */
-function roleOf(ctx: Ctx, agent: string): "elephant" | "goldfish" | undefined {
-  const egm = ctx.wf.phases.filter((p) => p.type === "egm");
-  if (egm.some((p) => p.elephant === agent)) return "elephant";
-  if (egm.some((p) => p.goldfish.includes(agent))) return "goldfish";
+/** Elephant = long-context planner; goldfish = every fresh-context agent (reviewers, builders). By phase, not by name. */
+function roleOf(ctx: Ctx, phaseId: string, agent: string): "elephant" | "goldfish" | undefined {
+  const p = ctx.wf.phases.find((x) => x.id === phaseId);
+  if (p?.type === "egm") return p.elephant === agent ? "elephant" : "goldfish";
+  if (p?.type === "implement") return "goldfish";
   return undefined;
 }
 
@@ -196,7 +196,7 @@ async function call<T>(
     emit: (e) =>
       emit(ctx, {
         ...e,
-        data: { ...e.data, role: roleOf(ctx, agentName), ...(taskId && { taskId }) },
+        data: { ...e.data, role: roleOf(ctx, phase, agentName), ...(taskId && { taskId }) },
       }),
     io: ctx.deps.io,
     sandbox: ctx.wf.sandbox,
@@ -450,6 +450,7 @@ async function elephant(
       `${phase.elephant} failed in phase ${phase.id}: ${r.error ?? "no structured plan returned"}`,
     );
   const plan = { ...r.output, declined: r.output.declined ?? [], tasks: r.output.tasks ?? [] };
+  plan.tasks = planChecks(ctx, plan.tasks);
   st.writeArtifact(ctx.state, phase.output, plan.body);
   st.writeArtifact(ctx.state, "tasks.json", JSON.stringify(plan.tasks, null, 2));
   ctx.state.commands = planCommands(ctx, plan.commands);
@@ -457,9 +458,26 @@ async function elephant(
   return plan;
 }
 
+const blockedList = () => blockedCommands(loadGuardrails().permissions.deny);
+
+/** Drop planner-chosen task checks that the guardrails block; the task itself stays. */
+function planChecks(ctx: Ctx, tasks: Task[]): Task[] {
+  const blocked = blockedList();
+  for (const t of tasks) {
+    if (!t.check) continue;
+    const cmd = t.check;
+    const hit = blockedCommand(cmd, blocked);
+    if (hit) {
+      delete t.check;
+      log(ctx, "plan", `dropped check for task ${t.id}: \`${cmd}\` (\`${hit}\` is blocked)`);
+    }
+  }
+  return tasks;
+}
+
 /** The planner's commands, with the ones pinned in .factory/config.yaml winning key by key. */
 function planCommands(ctx: Ctx, planned: PlanOutput["commands"] = {}): RunState["commands"] {
-  const blocked = blockedCommands(loadGuardrails().permissions.deny);
+  const blocked = blockedList();
   const out: RunState["commands"] = {};
   for (const [k, cmd] of Object.entries(planned) as [keyof RunState["commands"], string][]) {
     const hit = cmd && blockedCommand(cmd, blocked);
@@ -495,6 +513,8 @@ async function egmPhase(ctx: Ctx, phase: EgmPhaseT, notes?: string): Promise<voi
           .map(([k, v]) => `${k}=${v}`)
           .join(" · ") || "(none)"
       }`,
+      "Checks:",
+      ...plan.tasks.map((t) => `  ${t.id}: ${t.check ?? "(no check)"}`),
     ];
     const repeated = blocking.some((f) => seen.has(normIssue(f.issue)));
     for (const f of blocking) seen.add(normIssue(f.issue));
@@ -537,12 +557,13 @@ export function topoSort(tasks: Task[]): Task[] {
 }
 
 /** Contiguous run of tasks from `start` whose deps are done and whose files don't overlap. */
-function nextWave(tasks: Task[], start: number): Task[] {
+function nextWave(tasks: Task[], start: number, max: number): Task[] {
   // ponytail: contiguous waves with exact file matching (no glob expansion); smarter packing if builds get slow
   const done = new Set(tasks.slice(0, start).map((t) => t.id));
   const wave = [tasks[start]];
   const files = new Set(tasks[start].files ?? []);
   for (const t of tasks.slice(start + 1)) {
+    if (wave.length >= max) break;
     const ready = (t.deps ?? []).every((d) => done.has(d));
     if (!ready || !t.files?.length || !wave[0].files?.length || t.files.some((f) => files.has(f)))
       break;
@@ -572,17 +593,16 @@ function revertLocked(ctx: Ctx, cwd: string, before: string, allowed: string[]):
  * the agents' scrubbed env. Only an install you pinned in .factory/config.yaml gets your full env
  * (private registries need their token).
  */
-function runCmd(ctx: Ctx, name: keyof RunState["commands"], cwd: string) {
-  const cmd = ctx.state.commands[name] as string;
-  const pinned = name === "install" && ctx.wf.commands.install === cmd;
-  return git.sh(cmd, cwd, { env: pinned ? undefined : scrubEnv(process.env) });
+async function runCmd(cmd: string, cwd: string, fullEnv = false) {
+  return git.sh(cmd, cwd, { env: fullEnv ? undefined : scrubEnv(process.env) });
 }
 
 /** Fresh worktrees have no dependencies (node_modules etc. are untracked): install before checks run. */
-function install(ctx: Ctx, cwd: string, phase: string): void {
+async function install(ctx: Ctx, cwd: string, phase: string): Promise<void> {
   const cmd = ctx.state.commands.install;
   if (!cmd) return;
-  const r = runCmd(ctx, "install", cwd);
+  const pinned = ctx.wf.commands.install === cmd;
+  const r = await runCmd(cmd, cwd, pinned);
   ctx.installFailed ??= new Set();
   if (r.code === 0) ctx.installFailed.delete(cwd);
   else {
@@ -592,16 +612,11 @@ function install(ctx: Ctx, cwd: string, phase: string): void {
   }
 }
 
-function runChecks(ctx: Ctx, cwd: string, phase: string): string[] {
-  if (ctx.installFailed?.has(cwd)) install(ctx, cwd, phase);
-  const out: string[] = [];
-  for (const name of ["build", "lint"] as const) {
-    const cmd = ctx.state.commands[name];
-    if (!cmd) continue;
-    const r = runCmd(ctx, name, cwd);
-    if (r.code !== 0) out.push(`${name} failed (\`${cmd}\`):\n${truncateTail(r.out)}`);
-  }
-  return out;
+async function taskCheck(ctx: Ctx, task: Task, cwd: string, phase: string): Promise<string[]> {
+  if (ctx.installFailed?.has(cwd)) await install(ctx, cwd, phase);
+  if (!task.check) return [];
+  const r = await runCmd(task.check, cwd);
+  return r.code === 0 ? [] : [`check failed (\`${task.check}\`):\n${truncateTail(r.out)}`];
 }
 
 /** May this agent edit locked test paths? Its agent file's `canEditTests` wins; else the workflow's testBuilder. */
@@ -656,7 +671,7 @@ async function runTask(
           `You modified locked test files (now reverted): ${reverted.join(", ")}. Do not edit tests; if a test seems wrong, say so in your final text.`,
         );
     }
-    reasons.push(...runChecks(ctx, cwd, phase.id));
+    reasons.push(...(await taskCheck(ctx, task, cwd, phase.id)));
     if (!reasons.length) break;
     const reason = reasons.join("\n\n");
     if (attempt >= phase.maxRetries) {
@@ -679,7 +694,7 @@ async function runTask(
       agent: task.agent,
       data: { taskId: task.id, status: "retry", attempt: attempt + 1, reason },
     });
-    const retry = P.retryPrompt(truncateTail(reason), isTest);
+    const retry = P.retryPrompt(truncateTail(reason), isTest, task.id);
     res = await call(
       ctx,
       phase.id,
@@ -734,7 +749,7 @@ async function runWave(
       git.git(["branch", "-D", w.branch], state.repoRoot);
     } catch {}
     git.addWorktree(state.repoRoot, w.path, w.branch, base);
-    install(ctx, w.path, phase.id);
+    await install(ctx, w.path, phase.id);
   }
   try {
     const settled = await Promise.allSettled(
@@ -802,6 +817,41 @@ async function fix(
   save(ctx);
 }
 
+/** Run build → lint → test once each; a failing one goes to the fixer, then reruns only that command. */
+async function finalCommands(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
+  const wt = ctx.state.worktree;
+  const b = ctx.state.build;
+  for (const name of ["build", "lint", "test"] as const) {
+    const cmd = ctx.state.commands[name];
+    if (!cmd) continue;
+    let r = await runCmd(cmd, wt);
+    if (name === "test" && r.code !== 0 && b?.baselineTestsPass === false) {
+      // ponytail: baseline already red, so regressions can't be told apart from old failures; per-test diffing would fix that
+      log(ctx, phase.id, "tests fail, but the baseline was already failing — not auto-fixing");
+      continue;
+    }
+    for (let i = 0; r.code !== 0 && i < phase.maxRetries; i++) {
+      safePoint(ctx);
+      await fix(
+        ctx,
+        phase,
+        phase.fixer,
+        P.commandFixPrompt(name, cmd, truncateTail(r.out)),
+        `factory: fix ${name} (attempt ${i + 1})`,
+      );
+      r = await runCmd(cmd, wt);
+    }
+    log(ctx, phase.id, `final ${name} ${r.code === 0 ? "pass" : "fail"}`);
+    if (
+      r.code !== 0 &&
+      !(await ctx.deps.io.confirm(
+        `${name} still fails after ${phase.maxRetries} fix attempts. Continue anyway?`,
+      ))
+    )
+      throw new Paused(`final ${name} failing`);
+  }
+}
+
 async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
   const { state } = ctx;
   const wt = state.worktree;
@@ -819,13 +869,13 @@ async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
   else state.build = { taskIndex: 0, lastTaskCommit: git.head(wt) };
   const b = state.build;
   save(ctx);
-  install(ctx, wt, phase.id);
+  await install(ctx, wt, phase.id);
 
   const testCmd = state.commands.test;
   // A new project has no tests yet: leave the baseline unset so failing final tests still get fixed.
   const emptyBase = !git.git(["ls-tree", "--name-only", state.baseRef], wt);
   if (testCmd && b.baselineTestsPass === undefined && !emptyBase) {
-    b.baselineTestsPass = runCmd(ctx, "test", wt).code === 0;
+    b.baselineTestsPass = (await runCmd(testCmd, wt)).code === 0;
     log(
       ctx,
       phase.id,
@@ -834,12 +884,14 @@ async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
     save(ctx);
   }
 
-  // ponytail: no full test run per task on purpose — acceptance tests for later tasks fail until those tasks land.
+  // ponytail: only each task's own check runs per task; the project commands run once at the end.
   const planName = ctx.wf.phases.find((p) => p.type === "egm")?.output ?? "plan.md";
   const planSummary = (state.gateDetails[planName]?.[0] ?? "").replace(/^Summary: /, "");
   while (b.taskIndex < tasks.length) {
     safePoint(ctx);
-    const wave = phase.parallel ? nextWave(tasks, b.taskIndex) : [tasks[b.taskIndex]];
+    const wave = phase.parallel
+      ? nextWave(tasks, b.taskIndex, ctx.wf.maxParallel)
+      : [tasks[b.taskIndex]];
     if (wave.length > 1) await runWave(ctx, phase, wave, planSummary);
     else await runTask(ctx, phase, wave[0], wt, planSummary);
     b.lastTaskCommit = git.head(wt);
@@ -847,33 +899,7 @@ async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
     save(ctx);
   }
 
-  if (testCmd) {
-    let r = runCmd(ctx, "test", wt);
-    if (r.code !== 0 && b.baselineTestsPass === false) {
-      // ponytail: baseline already red, so regressions can't be told apart from old failures; per-test diffing would fix that
-      log(ctx, phase.id, "tests fail, but the baseline was already failing — not auto-fixing");
-    } else {
-      for (let i = 0; r.code !== 0 && i < phase.maxRetries; i++) {
-        safePoint(ctx);
-        await fix(
-          ctx,
-          phase,
-          phase.fixer,
-          P.testFixPrompt(truncateTail(r.out)),
-          `factory: fix tests (attempt ${i + 1})`,
-        );
-        r = runCmd(ctx, "test", wt);
-      }
-      log(ctx, phase.id, `final tests ${r.code === 0 ? "pass" : "fail"}`);
-      if (
-        r.code !== 0 &&
-        !(await ctx.deps.io.confirm(
-          `Tests still fail after ${phase.maxRetries} fix attempts. Continue anyway?`,
-        ))
-      )
-        throw new Paused("final tests failing");
-    }
-  }
+  await finalCommands(ctx, phase);
 
   if (!phase.reviewers.length) return;
   for (let round = 0; ; round++) {

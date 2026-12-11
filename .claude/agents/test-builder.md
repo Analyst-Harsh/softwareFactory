@@ -37,7 +37,7 @@ the reason described in the bug, not because of a typo or missing import.
 - New acceptance tests are **expected to fail** until the implementation exists. That is fine. They must
   fail for the right reason: the feature is missing, not the test is broken. Where the module does not
   exist yet, import it from the path the card's `interfaces` specify.
-- Run the test command. Confirm the tests are collected and executed, and that existing tests still pass.
+- Verify your work only with the `check` command on your task card. Never run the full build, lint or test suite: the factory runs those once at the end. Your check only compiles or collects the tests; they are expected to fail until the feature exists.
 - Do not write implementation code, beyond the minimal stubs a statically typed language needs to compile -
   and only when the card allows it.
 

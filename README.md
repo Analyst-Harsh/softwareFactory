@@ -45,11 +45,19 @@ ignored through git's local exclude file.
    migrations, risks). Approve it or request changes.
 3. **Plan:** the planner writes `plan.md` and `tasks.json` naming real files, and picks the project's
    `install/build/lint/test` commands (CI config first). Goldfish reviewers loop with it until it passes.
-   You approve the plan **and the commands** on one screen.
+   Each task gets an optional `check`: one scoped, cheap command (for example a single test file) that the
+   planner picks. The plan gate shows them as `Checks:` (`(no check)` for a task without one). A check the
+   guardrails would block is dropped: the task is kept and a log line is written.
+   You approve the plan, the commands and the checks on one screen.
 4. **Build:** in a new project the scaffold task runs first. Acceptance tests are written and locked, then
-   the feature tasks run, with a commit per task and build and lint after each one. Reviewers check every
-   wave. In an existing project the suite runs once first as a **baseline**, so old failures aren't blamed
+   the feature tasks run, with a commit per task. Reviewers check every wave. In an existing project the suite runs once first as a **baseline**, so old failures aren't blamed
    on builders, and a **regression gate** at the end requires everything to pass.
+
+   After a task, only its `check` runs. If it fails, the same builder is resumed with the command and the
+   tail of its output, up to `maxRetries`. At the end, `build` → `lint` → `test` run once each; a failure goes
+   to the fixer, up to `maxRetries`. The baseline-test exemption is unchanged. Project commands run
+   asynchronously, so the dashboard and pause keep working; a pause takes effect after the running command finishes.
+   Independent tasks build in parallel waves of at most `maxParallel` tasks.
 5. **Deliver:** you get a summary and a branch name: `git diff main...factory/<id>`, then merge it yourself.
 
 **Tip:** agents work best with a `CLAUDE.md` describing your conventions. If you don't have one, run
@@ -131,7 +139,7 @@ package at the same paths, so a file of the same name replaces one:
 | File in your project | Effect |
 |---|---|
 | `CLAUDE.md` | Your conventions. Every agent reads it (create one with `claude /init`) |
-| `.factory/config.yaml` | **The** settings file, for every workflow: `commands`, `budgetUsd`, `lockedPaths`, `sandbox` |
+| `.factory/config.yaml` | **The** settings file, for every workflow: `commands`, `budgetUsd`, `maxParallel`, `lockedPaths`, `sandbox` |
 | `.claude/agents/<name>.md` | Same name replaces a built-in agent; a new name adds one for your workflows |
 | `.factory/workflows/<name>.yaml` | Same name replaces a built-in workflow; a new name adds one (`factory run -w <name>`) |
 | `.claude/settings.json` | Your own deny rules; they add to the factory's guardrails |
@@ -145,6 +153,7 @@ commands:                      # pin any of these; the planner picks the rest an
   install: pnpm install --frozen-lockfile
   test: pnpm test
 budgetUsd: 30                  # beats the workflow's budget
+maxParallel: 3                 # most tasks built in parallel per wave (default 2)
 lockedPaths: [spec/, "re:Test\\.java$"]    # only if your tests live outside the default layout
 sandbox:
   enabled: true                # false = opt out (not recommended)
@@ -155,6 +164,7 @@ sandbox:
 |---|---|---|
 | `commands.{install,build,lint,test}` | chosen by the planner | Commands the engine runs. Pinned keys win over the planner's, one by one |
 | `budgetUsd` | the workflow's (`50` feature, `15` bugfix, `25` refactor) | Hard cap for the whole run |
+| `maxParallel` | `2` | The most tasks that build at once in one wave. The phase's `parallel: false` still forces one at a time |
 | `lockedPaths` | `tests/`, `test/`, `__tests__/`, JS/TS `*.test\|spec.*`, Go `*_test.go`, Python `test_*.py` / `*_test.py` | Paths builders may not modify. `dir/` = folder, plain = exact path, `re:` = regex. Agents with `canEditTests: true` (the test-builder) are exempt |
 | `sandbox.enabled` | `true` | Bash sandbox for agents. Fails closed: if it can't start, the run stops |
 | `sandbox.allowedDomains` | npm, PyPI, GitHub (from `.claude/guardrails.json`) | Network allow-list inside the sandbox; replaces the default list |

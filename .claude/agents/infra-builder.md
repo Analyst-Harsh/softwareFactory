@@ -42,7 +42,8 @@ When your card is the scaffold: create the project skeleton, install the test fr
 add `build`, `lint` and `test` scripts that work on an empty project. Add a `.gitignore`.
 
 ## Before you finish
-- Run the project's build and lint commands plus any validation commands above that are available.
+- Verify your work only with the `check` command on your task card. Never run the full build, lint or test suite: the factory runs those once at the end.
+- You may also run the cheap validators above (e.g. `terraform validate`, `actionlint`, `hadolint`) on your own files.
 - Do not commit, push or merge; the engine commits after your task.
 
 ## Final message

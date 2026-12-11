@@ -247,6 +247,7 @@ program
     row("workflow", `${f.workflow}  ${dim(where(workflowPath(root, f.workflow)))}`);
     row("config", hasConfig ? ".factory/config.yaml" : dim("none (all defaults)"));
     row("budget", `$${wf.budgetUsd}`);
+    row("parallel", String(wf.maxParallel));
     console.log(chalk.bold("commands"));
     for (const k of ["install", "build", "lint", "test"] as const)
       console.log(

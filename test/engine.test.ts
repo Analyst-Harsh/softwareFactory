@@ -172,6 +172,7 @@ function fakeAgent(overrides: Record<string, Handler> = {}) {
     counts[name] = (counts[name] ?? 0) + 1;
     const n = counts[name];
     calls.push({ ...o, n });
+    o.emit({ type: "agent_start", phase: o.phase, agent: name });
     const r = (overrides[name] ?? defaults[name])?.(o, n) ?? {};
     return { ok: true, text: "done", costUsd: 0.01, sessionId: `sess-${name}-${n}`, ...r };
   }) as RunAgent;
@@ -234,9 +235,18 @@ describe("engine", () => {
     expect(card).toContain("plan summary");
     expect(card).not.toContain("PLAN-BODY");
     expect(card).toContain("Do not modify locked test paths");
-    expect(readFileSync(join(repo, ".factory", "runs", s.id, "events.jsonl"), "utf8")).toContain(
-      '"run_end"',
-    );
+    const evs = readFileSync(join(repo, ".factory", "runs", s.id, "events.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    expect(evs.some((e) => e.type === "run_end")).toBe(true);
+    // dashboard role follows the phase, not the agent's name anywhere in the workflow
+    const starts = evs.filter((e) => e.type === "agent_start");
+    const roleIn = (phase: string) =>
+      new Set(starts.filter((e) => e.phase === phase).map((e) => e.data?.role));
+    expect(roleIn("clarify")).toEqual(new Set([undefined]));
+    expect(roleIn("build")).toEqual(new Set(["goldfish"]));
+    expect(roleIn("plan")).toEqual(new Set(["elephant", "goldfish"]));
   });
 
   it("EGM: goldfish blocks round 1, passes round 2 → plan.v2", async () => {
@@ -778,5 +788,275 @@ describe("cleanup on success", () => {
     expect(s.status).toBe("failed");
     expect(existsSync(s.worktree)).toBe(true);
     expect(() => sh(repo, "rev-parse", "--verify", `refs/heads/${s.branch}`)).not.toThrow();
+  });
+});
+
+describe("engine: per-task checks and final commands", () => {
+  const withChecks = (checks: Record<string, string>): Task[] =>
+    TASKS.map((t) => (checks[t.id] ? { ...t, check: checks[t.id] } : t));
+  const plannerOf =
+    (tasks: Task[]): Handler =>
+    () => ({
+      output: { summary: "s", body: "B", tasks, declined: [] },
+    });
+  const setConfig = (repo: string, yaml: string) => {
+    write(repo, ".factory/config.yaml", yaml);
+    sh(repo, "add", "-A");
+    sh(repo, "commit", "-q", "-m", "config");
+  };
+  const eventsOf = (repo: string, id: string) =>
+    readFileSync(join(repo, ".factory", "runs", id, "events.jsonl"), "utf8");
+  const taskIdOf = (o: RunAgentOptions) => o.prompt.match(/"id": "(\w+)"/)?.[1];
+
+  it("AC-1/AC-6: a passing task check is kept in tasks.json and costs no extra builder call", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent({ planner: plannerOf(withChecks({ t2: "test -f src/app.js" })) });
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fake.runAgent, io: fakeIO().io },
+    );
+    expect(s.status).toBe("done");
+    const tasks = JSON.parse(readArtifact(s, "tasks.json") ?? "[]") as Task[];
+    expect(tasks.find((t) => t.id === "t2")?.check).toBe("test -f src/app.js");
+    expect(sh(repo, "log", "--format=%s", s.branch)).toContain("factory(t2)");
+    expect(fake.of("backend-builder")).toHaveLength(2); // t2, t3: no retry
+  });
+
+  it("AC-7: a failing check resumes the same builder session with the command and its output", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent({
+      planner: plannerOf(withChecks({ t2: "echo CHECK-OUT; test -f src/ok.js" })),
+      "backend-builder": (o, n) => {
+        const id = taskIdOf(o);
+        if (id === "t2") write(o.cwd, n === 1 ? "src/app.js" : "src/ok.js", "export {};\n");
+        if (id === "t3") write(o.cwd, "src/util.js", "export {};\n");
+      },
+    });
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fake.runAgent, io: fakeIO().io },
+    );
+    expect(s.status).toBe("done");
+    const second = fake.of("backend-builder")[1];
+    expect(second.resume).toBe("sess-backend-builder-1");
+    expect(second.prompt).toContain("test -f src/ok.js");
+    expect(second.prompt).toContain("CHECK-OUT");
+    expect(sh(repo, "ls-tree", "-r", "--name-only", s.branch)).toContain("src/ok.js");
+  });
+
+  it("AC-8: a check that never passes pauses the run after 1 + maxRetries builder calls", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent({ planner: plannerOf(withChecks({ t2: "false" })) });
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fake.runAgent, io: fakeIO({ confirm: false }).io },
+    );
+    expect(s.status).toBe("paused");
+    const t2Calls = fake.of("backend-builder").filter((c) => taskIdOf(c) === "t2");
+    expect(t2Calls).toHaveLength(3);
+  });
+
+  it("AC-2/AC-9: tasks without a check get no check key and exactly one builder call", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent();
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fake.runAgent, io: fakeIO().io },
+    );
+    expect(s.status).toBe("done");
+    const tasks = JSON.parse(readArtifact(s, "tasks.json") ?? "[]") as Record<string, unknown>[];
+    expect(tasks).toHaveLength(3);
+    for (const t of tasks) expect("check" in t).toBe(false);
+    expect(fake.of("test-builder")).toHaveLength(1);
+    expect(fake.of("backend-builder")).toHaveLength(2);
+  });
+
+  it("AC-4: a blocked check is dropped from the task and logged", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent({ planner: plannerOf(withChecks({ t2: "aws s3 ls" })) });
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "plan" },
+      { runAgent: fake.runAgent, io: fakeIO().io },
+    );
+    const tasks = JSON.parse(readArtifact(s, "tasks.json") ?? "[]") as Record<string, unknown>[];
+    const t2 = tasks.find((t) => t.id === "t2");
+    expect(t2).toBeDefined();
+    expect(t2 && "check" in t2).toBe(false);
+    const events = eventsOf(repo, s.id);
+    expect(events).toContain("dropped check for task t2");
+    expect(events).toContain("aws s3 ls");
+  });
+
+  it("AC-5: the plan gate lists each task's check right after the Commands line", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent({ planner: plannerOf(withChecks({ t1: "true" })) });
+    const { io, gates } = fakeIO();
+    await startRun(
+      { cwd: repo, requirement: "x", workflow: "plan" },
+      { runAgent: fake.runAgent, io },
+    );
+    const details = gates[0].details ?? [];
+    const cmd = details.findIndex((l) => l.startsWith("Commands:"));
+    expect(cmd).toBeGreaterThanOrEqual(0);
+    expect(details[cmd + 1]).toBe("Checks:");
+    expect(details).toContain("  t1: true");
+    expect(details).toContain("  t2: (no check)");
+  });
+
+  it("AC-10/AC-11: build and lint run once each at the end, never per task", async () => {
+    const repo = makeRepo();
+    const dir = mkdtempSync(join(tmpdir(), "factory-marker-"));
+    tmps.push(dir);
+    const M = join(dir, "m");
+    setConfig(
+      repo,
+      `commands: { build: "echo build >> ${M}", lint: "echo lint >> ${M}", test: "true" }\n`,
+    );
+    const seen: string[] = [];
+    const record = (o: RunAgentOptions) => {
+      seen.push(existsSync(M) ? readFileSync(M, "utf8") : "");
+      const id = taskIdOf(o);
+      if (id === "t2") write(o.cwd, "src/app.js", "export {};\n");
+      if (id === "t3") write(o.cwd, "src/util.js", "export {};\n");
+    };
+    const fake = fakeAgent({
+      "test-builder": (o) => {
+        record(o);
+        write(o.cwd, "test/app.test.js", "// acceptance\n");
+      },
+      "backend-builder": (o) => {
+        record(o);
+      },
+    });
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fake.runAgent, io: fakeIO().io },
+    );
+    expect(s.status).toBe("done");
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((v) => v === "")).toBe(true);
+    expect(readFileSync(M, "utf8")).toBe("build\nlint\n");
+    const events = eventsOf(repo, s.id);
+    expect(events).toContain("final build pass");
+    expect(events).toContain("final lint pass");
+  });
+
+  it("AC-12: a failing final command calls the fixer, then reruns only that command", async () => {
+    const repo = makeRepo();
+    setConfig(
+      repo,
+      'commands: { build: "test -f fixed.txt || (echo BOOM; exit 1)", test: "true" }\n',
+    );
+    const fake = fakeAgent({
+      "backend-builder": (o) => {
+        if (o.prompt.includes("fails on this branch"))
+          return void write(o.cwd, "fixed.txt", "ok\n");
+        const id = taskIdOf(o);
+        if (id === "t2") write(o.cwd, "src/app.js", "export {};\n");
+        if (id === "t3") write(o.cwd, "src/util.js", "export {};\n");
+      },
+    });
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fake.runAgent, io: fakeIO().io },
+    );
+    const fixes = fake
+      .of("backend-builder")
+      .filter((c) => c.prompt.includes("fails on this branch"));
+    expect(fixes).toHaveLength(1);
+    expect(fixes[0].prompt).toContain("build");
+    expect(fixes[0].prompt).toContain("BOOM");
+    expect(s.status).toBe("done");
+    expect(sh(repo, "log", "--format=%s", s.branch)).toContain("factory: fix build (attempt 1)");
+  });
+
+  it("AC-12: a final command that never passes pauses after maxRetries fixer calls", async () => {
+    const repo = makeRepo();
+    setConfig(repo, 'commands: { build: "false", test: "true" }\n');
+    const fake = fakeAgent();
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fake.runAgent, io: fakeIO({ confirm: false }).io },
+    );
+    expect(s.status).toBe("paused");
+    const fixes = fake
+      .of("backend-builder")
+      .filter((c) => c.prompt.includes("fails on this branch"));
+    expect(fixes).toHaveLength(2);
+  });
+
+  it("AC-13: a failing baseline test is not auto-fixed", async () => {
+    const repo = makeRepo();
+    setConfig(repo, 'commands: { build: "true", test: "false" }\n');
+    const fake = fakeAgent();
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fake.runAgent, io: fakeIO().io },
+    );
+    expect(s.build?.baselineTestsPass).toBe(false);
+    expect(fake.of("backend-builder").some((c) => c.prompt.includes("fails on this branch"))).toBe(
+      false,
+    );
+    expect(eventsOf(repo, s.id)).toContain("not auto-fixing");
+  });
+
+  it("AC-14/AC-15: a wave runs at most 2 tasks at once by default", async () => {
+    const repo = makeRepo();
+    const ids = ["a", "b", "c", "d"];
+    const tasks: Task[] = ids.map((id) => ({
+      id,
+      title: `task ${id}`,
+      agent: "backend-builder",
+      deps: [],
+      files: [`src/${id}.js`],
+      description: "",
+      acceptance: [],
+    }));
+    const fake = fakeAgent({
+      planner: plannerOf(tasks),
+      "backend-builder": (o) => {
+        write(o.cwd, `src/${taskIdOf(o)}.js`, "export {};\n");
+      },
+    });
+    let active = 0;
+    let peak = 0;
+    const runAgent = (async (o: RunAgentOptions) => {
+      if (o.agent.name !== "backend-builder") return fake.runAgent(o);
+      active++;
+      peak = Math.max(peak, active);
+      try {
+        await new Promise((r) => setTimeout(r, 100));
+        return await fake.runAgent(o);
+      } finally {
+        active--;
+      }
+    }) as RunAgent;
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "parallel" },
+      { runAgent, io: fakeIO().io },
+    );
+    expect(s.status).toBe("done");
+    expect(peak).toBeLessThanOrEqual(2);
+    expect(peak).toBe(2);
+    const log = sh(repo, "log", "--format=%s", s.branch);
+    for (const id of ids) expect(log).toContain(`factory(${id})`);
+    expect(s.build?.taskIndex).toBe(4);
+  });
+
+  it("AC-18: task checks run with a scrubbed environment", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent({ planner: plannerOf(withChecks({ t2: 'test -z "$FAKE_SECRET"' })) });
+    process.env.FAKE_SECRET = "shh";
+    try {
+      const s = await startRun(
+        { cwd: repo, requirement: "x", workflow: "build" },
+        { runAgent: fake.runAgent, io: fakeIO().io },
+      );
+      expect(s.status).toBe("done");
+      const t2Calls = fake.of("backend-builder").filter((c) => taskIdOf(c) === "t2");
+      expect(t2Calls).toHaveLength(1);
+    } finally {
+      delete process.env.FAKE_SECRET;
+    }
   });
 });

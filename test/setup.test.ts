@@ -19,10 +19,18 @@ import {
   loadWorkflow,
   PKG,
   parseAgentFile,
+  SettingsSchema,
   workflowPath,
 } from "../src/config.js";
 import { addWorktree } from "../src/git.js";
-import type { HumanIO } from "../src/types.js";
+import {
+  commandFixPrompt,
+  planFixPrompt,
+  planNotesPrompt,
+  planPrompt,
+  taskCard,
+} from "../src/prompts.js";
+import type { HumanIO, RunState, Task } from "../src/types.js";
 
 const tmps: string[] = [];
 afterEach(() => {
@@ -201,5 +209,77 @@ describe(".worktreeinclude", () => {
     expect(readFileSync(join(wt, ".env"), "utf8")).toBe("A=1\n");
     expect(existsSync(join(wt, ".env.test"))).toBe(false); // ignored but not listed
     expect(existsSync(join(wt, "config/local.json"))).toBe(false); // listed but not ignored
+  });
+});
+
+describe("maxParallel setting", () => {
+  it("AC-14: defaults to 2", () => {
+    expect(SettingsSchema.parse({}).maxParallel).toBe(2);
+    const d = dir({ ".factory/config.yaml": "budgetUsd: 5\n" });
+    expect(loadWorkflow(d, "bugfix", loadAgents(d)).maxParallel).toBe(2);
+  });
+
+  it("AC-16: rejects non-positive and non-integer values, accepts 3", () => {
+    for (const v of [0, -1, 1.5])
+      expect(SettingsSchema.safeParse({ maxParallel: v }).success, String(v)).toBe(false);
+    expect(SettingsSchema.parse({ maxParallel: 3 }).maxParallel).toBe(3);
+  });
+});
+
+describe("prompts", () => {
+  const task = {
+    id: "T1",
+    title: "t",
+    agent: "backend-builder",
+    deps: [],
+    files: [],
+    description: "d",
+    acceptance: [],
+    check: "pnpm vitest run test/a.test.ts",
+  } as Task;
+
+  it("AC-3: plan prompts tell the planner to set a scoped check and handle monorepos", () => {
+    const p = planPrompt({ requirement: "x" } as RunState, []);
+    expect(p).toContain("check");
+    expect(p).toContain("scoped");
+    expect(p).toContain("monorepos");
+    expect(planFixPrompt([])).toContain("monorepos");
+    expect(planNotesPrompt("n")).toContain("monorepos");
+  });
+
+  it("AC-19: task card shows the check and forbids the full suite", () => {
+    const c = taskCard(task, "sum", { build: "pnpm build" }, false);
+    expect(c).toContain("# Check");
+    expect(c).toContain("pnpm vitest run test/a.test.ts");
+    expect(c).toContain("Do not run the full build, lint or test suite.");
+    expect(c).toContain("Do not modify locked test paths");
+    expect(c).toContain("pnpm build");
+  });
+
+  it("AC-19: task card without a check says so", () => {
+    const { check: _check, ...rest } = task as Task & { check?: string };
+    expect(taskCard(rest as Task, "sum", { build: "pnpm build" }, false)).toContain(
+      "No check command",
+    );
+  });
+
+  it("commandFixPrompt names the command, its output and the locked-test rule", () => {
+    const c = commandFixPrompt("build", "pnpm build", "BOOM");
+    for (const s of [
+      "build",
+      "pnpm build",
+      "BOOM",
+      "fails on this branch",
+      "Do not modify locked test paths",
+    ])
+      expect(c).toContain(s);
+  });
+});
+
+describe("builder agent docs", () => {
+  it.each(["backend", "infra", "uiux", "test"])("FR-8: %s-builder mentions the check rule", (n) => {
+    const text = readFileSync(join(PKG, ".claude/agents", `${n}-builder.md`), "utf8").toLowerCase();
+    expect(text).toContain("check");
+    expect(text).toContain("full build, lint or test suite");
   });
 });

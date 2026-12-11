@@ -98,6 +98,7 @@ export const WorkflowSchema = z.object({
 /** .factory/config.yaml: the project's settings, shared by every workflow. All optional. */
 export const SettingsSchema = z.object({
   budgetUsd: z.number().positive().optional(), // beats the workflow's budget
+  maxParallel: z.number().int().positive().default(2), // the most tasks that build in parallel at once
   commands: CommandsSchema.default({}), // pinned commands; the planner fills in the rest
   // Paths builders may not modify (test locking). Dirs end with "/", or a regex source in "re:...".
   lockedPaths: z.array(z.string()).default(DEFAULT_LOCKED_PATHS),

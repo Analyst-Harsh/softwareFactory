@@ -52,7 +52,7 @@ narrow jobs** (Stripe's "blueprint" pattern):
 ```
 src/
   cli.ts        commander entry: run | resume | status | config | gui; preflight check
-  engine.ts     ★ the orchestrator: phases, EGM loop, build loop, resume    (771 lines)
+  engine.ts     ★ the orchestrator: phases, EGM loop, build loop, resume    (937 lines)
   agent.ts      ★ runAgent(): the only place that calls the SDK             (runAgent :67)
   prompts.ts    JSON schemas + prompt builders for every agent role
   config.ts     zod schemas: workflow YAML, .factory/config.yaml settings, agent frontmatter; built-in lookup (PKG)
@@ -77,7 +77,7 @@ docs/           this file
 **① CLI → engine** (`cli.ts`): loads the workflow, picks an IO mode (`ink` / `plain` / `answers`),
 builds `deps = { runAgent, io }` and calls `startRun()`. Because dependencies are injected, the tests can fake both.
 
-**② Create the run** (`engine.ts` `startRun` :53):
+**② Create the run** (`engine.ts` `startRun` :84):
 - `repoRootOf(cwd)`, require ≥ 1 commit, warn if the tree is dirty.
 - `git worktree add -b factory/<id> .factory/worktrees/<id> HEAD`. From here on **every agent's
   `cwd` is the worktree**, so the user's checkout is never touched.
@@ -171,23 +171,27 @@ loop:    goldfish reviewers in parallel, FRESH query() each, see only docs + pla
 ```
 Declined findings are passed to the next reviewers so they don't keep raising the same point.
 
-### 5.4 The build loop (`implementPhase` :680, `runTask` :526)
+### 5.4 The build loop (`implementPhase` :855, `runTask` :636)
 ```
-tasks.json → topoSort (:457, stable, follows deps) → install (:507) → baseline `test` once
+tasks.json → topoSort (:541, stable, follows deps) → install (:601) → baseline `test` once
 for each task (safePoint before each):
    before = HEAD
    runAgent(builder, task card, lockedPaths)        // test-builder: no lock
-   checks: agent ok? · revertLocked (:492) · runChecks (:515) = build + lint
-   fail → resume the same session with the error output, up to maxRetries → then io.confirm (escalate)
+   checks: agent ok? · revertLocked (:577) · taskCheck (:615) = only the task's own `check` (if any)
+   fail → resume the same session with the command and output tail, up to maxRetries → then io.confirm (escalate)
    git commitAll "factory(T7): …"; state.build.lastTaskCommit = HEAD
-final: full `test` → fixer loop if red · reviewers on the full diff → fixer loop on P0/P1
+final: finalCommands (:821) = build → lint → test once each, fixer loop if red (up to maxRetries) · reviewers on the full diff → fixer loop on P0/P1
 ```
+- Each task's `check` is chosen by the planner (scoped, cheap), shown at the plan gate as `Checks:` (`(no check)` if
+  none). `planChecks` (:464) drops checks the guardrails block: the task stays and a log line is written.
+- Project commands run async (`sh` spawns with the scrubbed env and keeps a rolling output tail), so the dashboard
+  and pause keep working; pause takes effect after the running command finishes.
 - Full tests are **not** run per task on purpose: acceptance tests for later tasks fail until those tasks are built.
-- `parallel` (default on) → `runWave` (:610): tasks with non-overlapping `files` run in extra worktrees, then
-  are merged back in order. A merge conflict means the task is re-run in sequence.
+- `parallel` (default on) → `runWave` (:730): up to `maxParallel` (config.yaml, default 2) tasks with non-overlapping
+  `files` run in extra worktrees, then are merged back in order. `parallel: false` forces one task at a time. A merge conflict means the task is re-run in sequence.
 
 ### 5.5 Test locking: two layers
-1. **Prevent**: the `PreToolUse` hook denies Write/Edit on `lockedPaths` (`config.isLockedPath` :172).
+1. **Prevent**: the `PreToolUse` hook denies Write/Edit on `lockedPaths` (`config.isLockedPath` :238).
 2. **Detect**: after each task, `revertLocked` looks at `git diff before..` and reverts any locked file that changed.
    This also catches edits made through Bash (`sed`, `rm`). The builder is then retried with a note to leave tests alone.
 
@@ -217,7 +221,7 @@ phase the worktree is `resetHard` to `lastTaskCommit` and the task is re-run, so
 | A new specialist (for example `mobile-builder`) | Add `.claude/agents/mobile-builder.md` and list it under `builders:` | No |
 | Change process (skip overview, add a gate) | Edit `.factory/workflows/*.yaml` | No |
 | Different models or cost | `model:` / `budgetUsd:` in agent frontmatter | No |
-| A new phase type | Add it to `PhaseSchema` (`config.ts`), handle it in `runPhase` (`engine.ts` :291) | Yes, about 1 function |
+| A new phase type | Add it to `PhaseSchema` (`config.ts`), handle it in `runPhase` (`engine.ts` :339) | Yes, about 1 function |
 | A new UI (for example Slack approvals) | Implement the `HumanIO` interface (`types.ts`: ask/gate/confirm/notify) and register it in `ui/index.ts` | Yes, about 1 class |
 | Test an engine change | Copy `test/engine.test.ts`: a fake `RunAgent` writes files, a fake IO scripts decisions, real git runs in a temp repo | No SDK calls, no cost |
 
