@@ -247,6 +247,15 @@ describe("prompts", () => {
     expect(planNotesPrompt("n")).toContain("monorepos");
   });
 
+  it("plan prompt shows pinned commands so checks use the same runner", () => {
+    const pinned = planPrompt({ requirement: "x" } as RunState, [], {
+      build: "corepack pnpm build",
+    });
+    expect(pinned).toContain("corepack pnpm build");
+    expect(pinned).toContain("same runner");
+    expect(planPrompt({ requirement: "x" } as RunState, [])).not.toContain("Pinned commands");
+  });
+
   it("AC-19: task card shows the check and forbids the full suite", () => {
     const c = taskCard(task, "sum", { build: "pnpm build" }, false);
     expect(c).toContain("# Check");

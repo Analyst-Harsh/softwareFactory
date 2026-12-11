@@ -47,14 +47,16 @@ ignored through git's local exclude file.
    `install/build/lint/test` commands (CI config first). Goldfish reviewers loop with it until it passes.
    Each task gets an optional `check`: one scoped, cheap command (for example a single test file) that the
    planner picks. The plan gate shows them as `Checks:` (`(no check)` for a task without one). A check the
-   guardrails would block is dropped: the task is kept and a log line is written.
+   guardrails would block is dropped: the task is kept and a log line is written. Commands pinned in
+   `.factory/config.yaml` are shown to the planner, so checks use the same runner (e.g. `corepack pnpm …`).
    You approve the plan, the commands and the checks on one screen.
 4. **Build:** in a new project the scaffold task runs first. Acceptance tests are written and locked, then
    the feature tasks run, with a commit per task. Reviewers check every wave. In an existing project the suite runs once first as a **baseline**, so old failures aren't blamed
    on builders, and a **regression gate** at the end requires everything to pass.
 
    After a task, only its `check` runs. If it fails, the same builder is resumed with the command and the
-   tail of its output, up to `maxRetries`. At the end, `build` → `lint` → `test` run once each; a failure goes
+   tail of its output, up to `maxRetries`. A check whose command can't be found (exit 127) isn't retried:
+   you're asked straight away whether to skip it. At the end, `build` → `lint` → `test` run once each; a failure goes
    to the fixer, up to `maxRetries`. The baseline-test exemption is unchanged. Project commands run
    asynchronously, so the dashboard and pause keep working; a pause takes effect after the running command finishes.
    Independent tasks build in parallel waves of at most `maxParallel` tasks.
@@ -92,7 +94,7 @@ and a clickable path to the artifact:
 |---|---|
 | `v` | View the document (rendered markdown, or `$PAGER`) |
 | `d` | Diff against the previous revision |
-| `e` | Edit in `$EDITOR`, then approve as edited or ask the agent to reconcile |
+| `e` | Edit in `$EDITOR`. At the plan gate, approving an edited plan sends it back to the planner, which regenerates the tasks (and their checks), gets reviewed again and returns to the gate (`d` diffs against your edit). At other gates the edited file is approved as-is |
 | `c` | Request changes: your notes go back to the **same** agent session, and a new revision comes back to the gate |
 | `a` | Approve |
 | `q` | Save and quit. `factory resume` returns to this exact gate |

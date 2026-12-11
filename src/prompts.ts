@@ -117,8 +117,12 @@ export function revisePrompt(notes: string): string {
 const PLAN_OUTPUT = `Return structured output: "summary" (5-10 lines), "body" (full plan markdown), "tasks" (ordered build tasks: id, title, agent, deps, files, description, interfaces?, check?, acceptance[]; the scaffold task first; acceptance tests by the test builder before the code that satisfies them), "declined" (review findings you deliberately did not apply, each with a reason; [] if none) and "commands" (install/build/lint/test: for an existing repo what its CI and manifests actually run, checking CI config first; for a new project what the scaffold will set up; omit a key the project has no step for).
 Give each task a "check": one cheap shell command scoped to that task's files or package, which the factory runs after the task (e.g. \`pnpm --filter api build\`, \`eslint src/auth/*.ts\`, \`go build ./auth/...\`, \`pytest tests/test_auth.py\`). A test-builder task's check must not depend on code from later tasks: it may compile or collect the tests (e.g. \`tsc --noEmit -p test\`, \`pytest --collect-only tests/test_auth.py\`) but must not require them to pass. The "commands" run once at the end of the build; in big repos and monorepos choose ones that stay scoped and affordable (affected packages, not the whole world).`;
 
-export function planPrompt(state: RunState, inputs: string[]): string {
-  return `${context(state, inputs)}\n\n# Your job\nWrite the implementation plan and split it into small tasks a fresh builder can do from its task card alone.\n${PLAN_OUTPUT}`;
+export function planPrompt(state: RunState, inputs: string[], pinned: Commands = {}): string {
+  const cmds = Object.entries(pinned).filter(([, v]) => v);
+  const pin = cmds.length
+    ? `\n\n# Pinned commands (.factory/config.yaml)\nThese are fixed and are how this project runs its tools here:\n${cmds.map(([k, v]) => `- ${k}: \`${v}\``).join("\n")}\nWrite every task's "check" the same way (same runner and prefix, e.g. \`corepack pnpm …\` if the commands use it).`
+    : "";
+  return `${context(state, inputs)}\n\n# Your job\nWrite the implementation plan and split it into small tasks a fresh builder can do from its task card alone.\n${PLAN_OUTPUT}${pin}`;
 }
 
 export function planFixPrompt(findings: (Finding & { agent?: string })[]): string {
@@ -127,6 +131,10 @@ export function planFixPrompt(findings: (Finding & { agent?: string })[]): strin
 
 export function planNotesPrompt(notes: string): string {
   return `The user requested changes to the plan:\n\n${notes}\n\nProduce the full revised plan.\n${PLAN_OUTPUT}`;
+}
+
+export function planEditPrompt(edited: string): string {
+  return `The user edited the plan directly at the approval gate. The text below is the new source of truth. Regenerate the tasks (each with its check) and the commands to match it. Keep the user's text unless consistency requires a change, and mention any change in "summary". Produce the full plan.\n\n# Edited plan\n${edited}\n\n${PLAN_OUTPUT}`;
 }
 
 export function planReviewPrompt(state: RunState, inputs: string[], plan: PlanOutput): string {

@@ -156,6 +156,7 @@ export interface RunState {
   phaseIndex: number; // index into workflow.phases of the phase to (re)run
   sessions: Record<string, string>; // key (e.g. "planner", "requirements") -> SDK session id
   artifacts: Record<string, number>; // artifact name ("plan.md") -> latest revision number
+  gatePrev?: Record<string, number>; // artifact name -> revision [d] diffs against at its gate (set after an edited approve)
   costUsd: number;
   tokens?: TokenUsage; // optional so pre-change state.json loads
   commands: Commands; // resolved: .factory/config.yaml, then the planner's for missing keys

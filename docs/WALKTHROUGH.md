@@ -53,7 +53,7 @@ narrow jobs** (Stripe's "blueprint" pattern):
 src/
   cli.ts        commander entry: run | resume | status | config | gui; preflight check
   engine.ts     ★ the orchestrator: phases, EGM loop, build loop, resume    (937 lines)
-  agent.ts      ★ runAgent(): the only place that calls the SDK             (runAgent :67)
+  agent.ts      ★ runAgent(): the only place that calls the SDK             (runAgent)
   prompts.ts    JSON schemas + prompt builders for every agent role
   config.ts     zod schemas: workflow YAML, .factory/config.yaml settings, agent frontmatter; built-in lookup (PKG)
   state.ts      run folder, atomic state.json, artifact revisions, events.jsonl
@@ -77,16 +77,16 @@ docs/           this file
 **① CLI → engine** (`cli.ts`): loads the workflow, picks an IO mode (`ink` / `plain` / `answers`),
 builds `deps = { runAgent, io }` and calls `startRun()`. Because dependencies are injected, the tests can fake both.
 
-**② Create the run** (`engine.ts` `startRun` :84):
+**② Create the run** (`engine.ts` `startRun`):
 - `repoRootOf(cwd)`, require ≥ 1 commit, warn if the tree is dirty.
 - `git worktree add -b factory/<id> .factory/worktrees/<id> HEAD`. From here on **every agent's
   `cwd` is the worktree**, so the user's checkout is never touched.
 - `RunState` is written to `.factory/runs/<id>/state.json`, then `execute()`.
 
-**③ Phase loop** (`execute` :228):
+**③ Phase loop** (`execute`):
 ```ts
 while (state.phaseIndex < wf.phases.length) {
-  safePoint(ctx);                 // :129, throws Paused if the user pressed [p]
+  safePoint(ctx);                 // throws Paused if the user pressed [p]
   emit phase_start → runPhase(ctx, phase) → emit phase_end
   state.phaseIndex++; saveState();  // atomic: write tmp + rename
 }
@@ -95,18 +95,18 @@ while (state.phaseIndex < wf.phases.length) {
 `factory resume` re-enters at the same `phaseIndex`. A `process.once("exit")` hook marks
 hard-killed runs as paused too.
 
-**④ Every agent call goes through one function** (`call` :141 → `agent.ts runAgent` :67). `call()` passes in
+**④ Every agent call goes through one function** (`call` → `agent.ts runAgent`). `call()` passes in
 the worktree cwd, the sandbox settings and an `emit` callback, then adds the cost to `state.costUsd`,
 stores the SDK `sessionId`, and asks once if the run's `budgetUsd` is crossed.
 
-**⑤ Phase types** (`runPhase` :291):
+**⑤ Phase types** (`runPhase`):
 
 | Type | Function | What it does |
 |---|---|---|
-| `agent` | `agentPhase` :306 | One agent, schema `{summary, body}` → `writeArtifact()` → `requirements.v1.md` |
-| `gate` | `gatePhase` :336 | `io.gate()` returns approve / changes / quit. **changes**: find the phase that produced the doc and **resume its SDK session** with the notes → `vN+1`, then show the gate again |
-| `egm` | `egmPhase` :413 | The Elephant-Goldfish loop (§5.3) |
-| `implement` | `implementPhase` :680 | The build loop (§5.4) |
+| `agent` | `agentPhase` | One agent, schema `{summary, body}` → `writeArtifact()` → `requirements.v1.md` |
+| `gate` | `gatePhase` | `io.gate()` returns approve / changes / quit. **changes**: find the phase that produced the doc and **resume its SDK session** with the notes → `vN+1`, then show the gate again. **approve after edit**: if the doc came from an `egm` phase and the revision file differs from the planner's copy (`artifacts/<name>` vs `<name>.vN`), the edited text goes back to the elephant (session resumed) as the new source of truth. It regenerates plan + tasks.json (checks still filtered by the guardrails), the goldfish loop reruns, and the gate reopens with `[d]` against the edit. Edits to agent-phase docs are approved as-is |
+| `egm` | `egmPhase` | The Elephant-Goldfish loop (§5.3) |
+| `implement` | `implementPhase` | The build loop (§5.4) |
 
 **⑥ End**: `status: "done"`, a `run_end` event, and the CLI prints the branch and cost. The engine
 **never merges**: you review `git diff <base>...factory/<id>`. On `done`, `execute()` calls
@@ -126,7 +126,7 @@ inside a worktree.
 ## 5. Key mechanisms (15 min)
 
 ### 5.1 The agent runner: `agent.ts`
-Agent file → SDK options (:120):
+Agent file → SDK options:
 ```ts
 query({ prompt, options: {
   cwd: worktree,
@@ -141,12 +141,12 @@ query({ prompt, options: {
   resume: sessionId,               // continue a session (gates, retries, Elephant)
 }})
 ```
-- **`canUseTool`** (:79): `AskUserQuestion` → `io.ask()` → `{behavior:"allow", updatedInput:{answers}}`,
+- **`canUseTool`**: `AskUserQuestion` → `io.ask()` → `{behavior:"allow", updatedInput:{answers}}`,
   limited by `maxQuestionRounds`. A tool listed in the agent file is allowed. **Anything else is denied and logged.**
   `allowedTools` is deliberately not set, because it would bypass this callback.
-- **Message stream** (:150): `system/init` gives the session id. `assistant` blocks become `agent_text` / `tool_use`
+- **Message stream**: `system/init` gives the session id. `assistant` blocks become `agent_text` / `tool_use`
   events. `result` gives `structured_output`, `total_cost_usd` and `usage` (tokens).
-- **Resume cost fix** (:167): a resumed session's `total_cost_usd` is cumulative, so it's tracked per session and
+- **Resume cost fix**: a resumed session's `total_cost_usd` is cumulative, so it's tracked per session and
   only the difference is counted.
 - Never throws: every failure becomes `{ ok: false, error }`, and the engine decides what to do.
 
@@ -158,9 +158,9 @@ query({ prompt, options: {
 | `VERDICT_SCHEMA` `{verdict, findings[{severity P0–P3, file, issue, fix}]}` | all reviewers | Only **P0/P1 block**. P2/P3 are shown, not enforced |
 
 `context()` adds the requirement and the input artifacts to every prompt. Project knowledge comes from `CLAUDE.md` (loaded by the SDK) and the code itself.
-Builders get a **goldfish task card** (`taskCard` :144): only their task, the plan summary and the commands.
+Builders get a **goldfish task card** (`taskCard`): only their task, the plan summary and the commands.
 
-### 5.3 Elephant-Goldfish planning (`egmPhase` :413)
+### 5.3 Elephant-Goldfish planning (`egmPhase`)
 ```
 round 1: planner (Elephant, session kept) → plan.vN.md + tasks.json
 loop:    goldfish reviewers in parallel, FRESH query() each, see only docs + plan
@@ -169,29 +169,31 @@ loop:    goldfish reviewers in parallel, FRESH query() each, see only docs + pla
          round == maxRounds or the same finding repeats → stop, open findings go to the gate
          else → resume the Elephant session with the findings (it fixes them or declines with a reason) → vN+1
 ```
-Declined findings are passed to the next reviewers so they don't keep raising the same point.
+Declined findings are passed to the next reviewers so they don't keep raising the same point. After an edit-and-approve at the plan gate, the Elephant is resumed with the edited plan and regenerates plan + tasks, then the loop reruns.
 
-### 5.4 The build loop (`implementPhase` :855, `runTask` :636)
+### 5.4 The build loop (`implementPhase`, `runTask`)
 ```
-tasks.json → topoSort (:541, stable, follows deps) → install (:601) → baseline `test` once
+tasks.json → topoSort (stable, follows deps) → install → baseline `test` once
 for each task (safePoint before each):
    before = HEAD
    runAgent(builder, task card, lockedPaths)        // test-builder: no lock
-   checks: agent ok? · revertLocked (:577) · taskCheck (:615) = only the task's own `check` (if any)
+   checks: agent ok? · revertLocked · taskCheck = only the task's own `check` (if any)
    fail → resume the same session with the command and output tail, up to maxRetries → then io.confirm (escalate)
    git commitAll "factory(T7): …"; state.build.lastTaskCommit = HEAD
-final: finalCommands (:821) = build → lint → test once each, fixer loop if red (up to maxRetries) · reviewers on the full diff → fixer loop on P0/P1
+final: finalCommands = build → lint → test once each, fixer loop if red (up to maxRetries) · reviewers on the full diff → fixer loop on P0/P1
 ```
 - Each task's `check` is chosen by the planner (scoped, cheap), shown at the plan gate as `Checks:` (`(no check)` if
-  none). `planChecks` (:464) drops checks the guardrails block: the task stays and a log line is written.
+  none). `planChecks` drops checks the guardrails block: the task stays and a log line is written.
+  `planPrompt` lists the commands pinned in `.factory/config.yaml`, so checks use the same runner. In `taskCheck`,
+  exit 127 (command not found) skips the builder retries and goes straight to `io.confirm` (skip the check or pause).
 - Project commands run async (`sh` spawns with the scrubbed env and keeps a rolling output tail), so the dashboard
   and pause keep working; pause takes effect after the running command finishes.
 - Full tests are **not** run per task on purpose: acceptance tests for later tasks fail until those tasks are built.
-- `parallel` (default on) → `runWave` (:730): up to `maxParallel` (config.yaml, default 2) tasks with non-overlapping
+- `parallel` (default on) → `runWave`: up to `maxParallel` (config.yaml, default 2) tasks with non-overlapping
   `files` run in extra worktrees, then are merged back in order. `parallel: false` forces one task at a time. A merge conflict means the task is re-run in sequence.
 
 ### 5.5 Test locking: two layers
-1. **Prevent**: the `PreToolUse` hook denies Write/Edit on `lockedPaths` (`config.isLockedPath` :238).
+1. **Prevent**: the `PreToolUse` hook denies Write/Edit on `lockedPaths` (`config.isLockedPath`).
 2. **Detect**: after each task, `revertLocked` looks at `git diff before..` and reverts any locked file that changed.
    This also catches edits made through Bash (`sed`, `rm`). The builder is then retried with a note to leave tests alone.
 
@@ -209,7 +211,7 @@ phase the worktree is `resetHard` to `lastTaskCommit` and the task is re-run, so
 - **Ink dashboard** (`ui/InkIO.tsx`): a small external store + `useSyncExternalStore`. `ask/gate/confirm` push
   a pending panel onto a queue and return a Promise that resolves when you finish the panel. The engine just
   `await`s the human. `pauseRequested()` reads a flag set by `[p]` or the first Ctrl-C.
-- **Reducer** `ui/model.ts reduce` (:102) is pure: events become phases, agents, log, cost and tokens. The web GUI
+- **Reducer** `ui/model.ts reduce` is pure: events become phases, agents, log, cost and tokens. The web GUI
   (`ui/gui.ts`) replays and tails the same `events.jsonl` over SSE.
 
 ---
@@ -221,7 +223,7 @@ phase the worktree is `resetHard` to `lastTaskCommit` and the task is re-run, so
 | A new specialist (for example `mobile-builder`) | Add `.claude/agents/mobile-builder.md` and list it under `builders:` | No |
 | Change process (skip overview, add a gate) | Edit `.factory/workflows/*.yaml` | No |
 | Different models or cost | `model:` / `budgetUsd:` in agent frontmatter | No |
-| A new phase type | Add it to `PhaseSchema` (`config.ts`), handle it in `runPhase` (`engine.ts` :339) | Yes, about 1 function |
+| A new phase type | Add it to `PhaseSchema` (`config.ts`), handle it in `runPhase` (`engine.ts`) | Yes, about 1 function |
 | A new UI (for example Slack approvals) | Implement the `HumanIO` interface (`types.ts`: ask/gate/confirm/notify) and register it in `ui/index.ts` | Yes, about 1 class |
 | Test an engine change | Copy `test/engine.test.ts`: a fake `RunAgent` writes files, a fake IO scripts decisions, real git runs in a temp repo | No SDK calls, no cost |
 

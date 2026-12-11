@@ -179,13 +179,21 @@ function fakeAgent(overrides: Record<string, Handler> = {}) {
   return { runAgent, calls, of: (name: string) => calls.filter((c) => c.agent.name === name) };
 }
 
-function fakeIO(opts: { gates?: GateDecision[]; confirm?: boolean; pause?: () => boolean } = {}) {
+function fakeIO(
+  opts: {
+    gates?: GateDecision[];
+    confirm?: boolean;
+    pause?: () => boolean;
+    onGate?: (req: GateRequest, i: number) => void;
+  } = {},
+) {
   const gates: GateRequest[] = [];
   const decisions = [...(opts.gates ?? [])];
   const io: HumanIO = {
     ask: async () => ({}),
     gate: async (req) => {
       gates.push(req);
+      opts.onGate?.(req, gates.length - 1);
       return decisions.shift() ?? { action: "approve" };
     },
     confirm: async () => opts.confirm ?? true,
@@ -247,6 +255,11 @@ describe("engine", () => {
     expect(roleIn("clarify")).toEqual(new Set([undefined]));
     expect(roleIn("build")).toEqual(new Set(["goldfish"]));
     expect(roleIn("plan")).toEqual(new Set(["elephant", "goldfish"]));
+    // the plan phase is announced before the planner's first (longest) call
+    const planStart = evs.findIndex((e) => e.type === "phase_start" && e.phase === "plan");
+    const plannerStart = evs.findIndex((e) => e.type === "agent_start" && e.agent === "planner");
+    expect(planStart).toBeGreaterThanOrEqual(0);
+    expect(planStart).toBeLessThan(plannerStart);
   });
 
   it("EGM: goldfish blocks round 1, passes round 2 → plan.v2", async () => {
@@ -856,6 +869,32 @@ describe("engine: per-task checks and final commands", () => {
     expect(t2Calls).toHaveLength(3);
   });
 
+  it("a check whose command is missing asks at once instead of retrying the builder", async () => {
+    const run = async (confirm: boolean) => {
+      const repo = makeRepo();
+      const fake = fakeAgent({ planner: plannerOf(withChecks({ t2: "no-such-tool-xyz check" })) });
+      const asked: string[] = [];
+      const { io } = fakeIO({ confirm });
+      io.confirm = async (m) => {
+        asked.push(m);
+        return confirm;
+      };
+      const s = await startRun(
+        { cwd: repo, requirement: "x", workflow: "build" },
+        { runAgent: fake.runAgent, io },
+      );
+      const t2Calls = fake.of("backend-builder").filter((c) => taskIdOf(c) === "t2");
+      return { s, t2Calls, asked };
+    };
+    const yes = await run(true); // skip the check → task kept, run finishes
+    expect(yes.s.status).toBe("done");
+    expect(yes.t2Calls).toHaveLength(1);
+    expect(yes.asked.some((m) => m.includes("command not found"))).toBe(true);
+    const no = await run(false); // don't skip → paused, still no builder retry
+    expect(no.s.status).toBe("paused");
+    expect(no.t2Calls).toHaveLength(1);
+  });
+
   it("AC-2/AC-9: tasks without a check get no check key and exactly one builder call", async () => {
     const repo = makeRepo();
     const fake = fakeAgent();
@@ -1058,5 +1097,191 @@ describe("engine: per-task checks and final commands", () => {
     } finally {
       delete process.env.FAKE_SECRET;
     }
+  });
+});
+
+describe("edit at gate", () => {
+  const plan = (body: string, tasks: Task[] = TASKS): Partial<AgentResult> => ({
+    output: { summary: "s", body, tasks, declined: [] },
+  });
+  const eventsOf = (repo: string, id: string): FactoryEvent[] =>
+    readFileSync(join(repo, ".factory", "runs", id, "events.jsonl"), "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as FactoryEvent);
+  const regenTask = (extra: Partial<Task> = {}): Task => ({
+    id: "r1",
+    title: "regen",
+    agent: "backend-builder",
+    deps: [],
+    files: ["src/r1.js"],
+    description: "",
+    acceptance: [],
+    ...extra,
+  });
+  const editAt =
+    (edits: Record<number, string>) =>
+    (req: GateRequest, i: number): void => {
+      if (edits[i] !== undefined) writeFileSync(req.path, edits[i]);
+    };
+  const planRun = (repo: string) => ({ cwd: repo, requirement: "x", workflow: "plan" });
+
+  it("AC-1: plain approve of the plan accepts it unchanged", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent();
+    const { io, gates } = fakeIO();
+    const s = await startRun(planRun(repo), { runAgent: fake.runAgent, io });
+    expect(s.status).toBe("done");
+    expect(fake.of("planner")).toHaveLength(1);
+    expect(fake.of("reviewer-a")).toHaveLength(1);
+    expect(fake.of("reviewer-b")).toHaveLength(1);
+    expect(readArtifact(s, "plan.md")).toBe(readFileSync(gates[0].path, "utf8"));
+    expect(s.artifacts["plan.md"]).toBe(1);
+  });
+
+  it("AC-2/3/5/7/8, FR-9: approving an edited plan regenerates it and reopens the gate", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent({
+      planner: (_o, n) => (n === 1 ? plan("PLAN-BODY") : plan("REGEN-BODY", [regenTask()])),
+    });
+    const { io, gates } = fakeIO({ onGate: editAt({ 0: "EDITED PLAN\n" }) });
+    const s = await startRun(planRun(repo), { runAgent: fake.runAgent, io });
+    expect(s.status).toBe("done");
+    const planner = fake.of("planner");
+    expect(planner).toHaveLength(2);
+    expect(planner[1].resume).toBe("sess-planner-1");
+    expect(planner[1].prompt).toContain("EDITED PLAN");
+    expect(fake.of("reviewer-a")).toHaveLength(2);
+    expect(s.artifacts["plan.md"]).toBe(2);
+    expect(s.artifacts["tasks.json"]).toBe(2);
+    expect(readArtifact(s, "plan.md")).toBe("REGEN-BODY");
+    const tasks = JSON.parse(readArtifact(s, "tasks.json") ?? "[]") as Task[];
+    expect(tasks.map((t) => t.id)).toEqual(["r1"]);
+    expect(gates).toHaveLength(2);
+    expect(gates[1].path).toMatch(/plan\.v2\.md$/);
+    expect(gates[1].prevPath).toMatch(/plan\.v1\.md$/);
+    expect(readFileSync(gates[1].prevPath as string, "utf8")).toBe("EDITED PLAN\n");
+    const events = eventsOf(repo, s.id);
+    expect(
+      events.some(
+        (e) => e.type === "gate" && e.data?.status === "decided" && e.data?.edited === true,
+      ),
+    ).toBe(true);
+    expect(
+      events.some((e) => e.type === "log" && JSON.stringify(e).includes("edited at gate")),
+    ).toBe(true);
+  });
+
+  it("AC-4: a blocked check in the regenerated plan is dropped as usual", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent({
+      planner: (_o, n) =>
+        n === 1 ? plan("PLAN-BODY") : plan("REGEN-BODY", [regenTask({ check: "aws s3 ls" })]),
+    });
+    const { io } = fakeIO({ onGate: editAt({ 0: "EDITED PLAN\n" }) });
+    const s = await startRun(planRun(repo), { runAgent: fake.runAgent, io });
+    expect(s.status).toBe("done");
+    const tasks = JSON.parse(readArtifact(s, "tasks.json") ?? "[]") as Record<string, unknown>[];
+    expect(tasks.map((t) => t.id)).toEqual(["r1"]);
+    expect("check" in tasks[0]).toBe(false);
+    expect(JSON.stringify(eventsOf(repo, s.id))).toContain("dropped check for task r1");
+  });
+
+  it("AC-6: the review round count restarts after an edit and open findings are shown", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent({
+      "reviewer-a": (_o, n) => ({
+        output: n === 1 ? { verdict: "pass", findings: [] } : finding(`issue ${n}`),
+      }),
+    });
+    const { io, gates } = fakeIO({ onGate: editAt({ 0: "EDITED PLAN\n" }) });
+    const s = await startRun(planRun(repo), { runAgent: fake.runAgent, io });
+    expect(s.status).toBe("done");
+    const planner = fake.of("planner");
+    expect(planner).toHaveLength(4);
+    expect(planner[2].resume).toBe("sess-planner-2");
+    expect(planner[3].resume).toBe("sess-planner-3");
+    expect(fake.of("reviewer-a")).toHaveLength(4);
+    const details = gates[1].details ?? [];
+    expect(
+      details.some((l) => l.includes("Stopped after round 3") && l.includes("max rounds")),
+    ).toBe(true);
+    expect(details).toContain("Open findings:");
+    const rounds = eventsOf(repo, s.id)
+      .filter((e) => e.type === "phase_start" && e.phase === "plan")
+      .map((e) => e.data?.round);
+    expect(rounds).toEqual([1, 1, 2, 3]);
+  });
+
+  it("AC-9: a second edit is diffed against the latest revision and the baseline moves", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent();
+    const { io, gates } = fakeIO({ onGate: editAt({ 0: "EDIT ONE", 1: "EDIT TWO" }) });
+    const s = await startRun(planRun(repo), { runAgent: fake.runAgent, io });
+    expect(s.status).toBe("done");
+    const planner = fake.of("planner");
+    expect(planner).toHaveLength(3);
+    expect(planner[2].resume).toBe("sess-planner-2");
+    expect(planner[2].prompt).toContain("EDIT TWO");
+    expect(gates).toHaveLength(3);
+    expect(gates[2].path).toMatch(/plan\.v3\.md$/);
+    expect(gates[2].prevPath).toMatch(/plan\.v2\.md$/);
+  });
+
+  it("AC-10: an edit survives pause and resume at the gate", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent();
+    const first = fakeIO({
+      gates: [{ action: "quit" }],
+      onGate: editAt({ 0: "EDIT BEFORE QUIT" }),
+    });
+    const s = await startRun(planRun(repo), { runAgent: fake.runAgent, io: first.io });
+    expect(s.status).toBe("paused");
+    const r = await resumeRun(loadState(repo, s.id), { runAgent: fake.runAgent, io: fakeIO().io });
+    expect(r.status).toBe("done");
+    const planner = fake.of("planner");
+    expect(planner).toHaveLength(2);
+    expect(planner[1].prompt).toContain("EDIT BEFORE QUIT");
+  });
+
+  it("AC-11: an edit reverted to the original bytes counts as unedited", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent();
+    const { io } = fakeIO({
+      onGate: (req) => {
+        const original = readFileSync(req.path);
+        writeFileSync(req.path, "temporary change");
+        writeFileSync(req.path, original);
+      },
+    });
+    const s = await startRun(planRun(repo), { runAgent: fake.runAgent, io });
+    expect(s.status).toBe("done");
+    expect(fake.of("planner")).toHaveLength(1);
+  });
+
+  it("AC-12: an edit at a plain agent gate is accepted as today", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent();
+    const { io } = fakeIO({ onGate: editAt({ 0: "MY OVERVIEW" }) });
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "overview" },
+      { runAgent: fake.runAgent, io },
+    );
+    expect(s.status).toBe("done");
+    expect(fake.of("architect")).toHaveLength(1);
+    expect(readArtifact(s, "overview.md")).toBe("MY OVERVIEW");
+  });
+
+  it("AC-13: a failed regeneration fails the run and keeps the user's edit", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent({
+      planner: (_o, n) => (n === 2 ? { ok: false, error: "boom" } : plan("PLAN-BODY")),
+    });
+    const { io, gates } = fakeIO({ onGate: editAt({ 0: "EDITED PLAN\n" }) });
+    const s = await startRun(planRun(repo), { runAgent: fake.runAgent, io });
+    expect(s.status).toBe("failed");
+    expect(s.note).toContain("planner failed in phase plan");
+    expect(s.note).toContain("boom");
+    expect(readFileSync(gates[0].path, "utf8")).toBe("EDITED PLAN\n");
   });
 });

@@ -47,6 +47,19 @@ export function readArtifact(state: RunState, name: string): string | undefined 
   return existsSync(p) ? readFileSync(p, "utf8") : undefined;
 }
 
+/**
+ * True if the user edited the current revision file. Correct because `writeArtifact` writes both
+ * files with the same content and the only other writer of the unversioned copy is the gate's
+ * approve copy, so until approval the unversioned copy is the producer's baseline.
+ */
+export function revisionEdited(state: RunState, name: string): boolean {
+  if (!state.artifacts[name]) return false;
+  const rev = artifactPath(state, name);
+  const base = join(artifactsDir(state), name);
+  if (!existsSync(rev) || !existsSync(base)) return false;
+  return !readFileSync(rev).equals(readFileSync(base));
+}
+
 export function saveState(state: RunState): void {
   const dir = runDir(state.repoRoot, state.id);
   mkdirSync(dir, { recursive: true });
