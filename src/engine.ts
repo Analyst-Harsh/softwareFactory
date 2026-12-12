@@ -49,7 +49,7 @@ interface Ctx {
   wf: Workflow;
   agents: Map<string, AgentDef>;
   budgetAsk?: Promise<boolean>; // shared budget confirmation (parallel reviewers ask once)
-  installFailed?: Set<string>; // worktrees whose last install failed: retried before the next checks
+  needsInstall?: Set<string>; // worktrees whose install failed or hasn't run yet: installed before the next checks
 }
 
 type Blocking = Finding & { agent: string };
@@ -648,17 +648,16 @@ async function install(ctx: Ctx, cwd: string, phase: string): Promise<void> {
   if (!cmd) return;
   const pinned = ctx.wf.commands.install === cmd;
   const r = await runCmd(cmd, cwd, pinned);
-  ctx.installFailed ??= new Set();
-  if (r.code === 0) ctx.installFailed.delete(cwd);
+  ctx.needsInstall ??= new Set();
+  if (r.code === 0) ctx.needsInstall.delete(cwd);
   else {
-    // a new project: fails until the scaffold task creates the manifest; retried before the next checks
-    ctx.installFailed.add(cwd);
+    ctx.needsInstall.add(cwd);
     log(ctx, phase, `install failed (\`${cmd}\`):\n${truncateTail(r.out, 2000)}`);
   }
 }
 
 async function taskCheck(ctx: Ctx, task: Task, cwd: string, phase: string): Promise<string[]> {
-  if (ctx.installFailed?.has(cwd)) await install(ctx, cwd, phase);
+  if (ctx.needsInstall?.has(cwd)) await install(ctx, cwd, phase);
   if (!task.check) return [];
   const r = await runCmd(task.check, cwd);
   if (r.code === 127) {
@@ -874,6 +873,8 @@ async function fix(
 /** Run build → lint → test once each; a failing one goes to the fixer, then reruns only that command. */
 async function finalCommands(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
   const wt = ctx.state.worktree;
+  // e.g. a new project whose tasks had no checks: deps were never installed
+  if (ctx.needsInstall?.has(wt)) await install(ctx, wt, phase.id);
   const b = ctx.state.build;
   for (const name of ["build", "lint", "test"] as const) {
     const cmd = ctx.state.commands[name];
@@ -923,11 +924,15 @@ async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
   else state.build = { taskIndex: 0, lastTaskCommit: git.head(wt) };
   const b = state.build;
   save(ctx);
-  await install(ctx, wt, phase.id);
+  const emptyBase = !git.git(["ls-tree", "--name-only", state.baseRef], wt);
+  // A new project has nothing to install until the scaffold task adds a manifest: install before the next check instead.
+  if (emptyBase) {
+    ctx.needsInstall ??= new Set();
+    ctx.needsInstall.add(wt);
+  } else await install(ctx, wt, phase.id);
 
   const testCmd = state.commands.test;
   // A new project has no tests yet: leave the baseline unset so failing final tests still get fixed.
-  const emptyBase = !git.git(["ls-tree", "--name-only", state.baseRef], wt);
   if (testCmd && b.baselineTestsPass === undefined && !emptyBase) {
     b.baselineTestsPass = (await runCmd(testCmd, wt)).code === 0;
     log(

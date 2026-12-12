@@ -821,6 +821,43 @@ describe("engine: per-task checks and final commands", () => {
     readFileSync(join(repo, ".factory", "runs", id, "events.jsonl"), "utf8");
   const taskIdOf = (o: RunAgentOptions) => o.prompt.match(/"id": "(\w+)"/)?.[1];
 
+  it("new project: no install before the scaffold, one install once the manifest exists", async () => {
+    const repo = makeRepo();
+    const installs = join(repo, "..", `${repo.split("/").pop()}-installs.log`);
+    tmps.push(installs);
+    // Empty base commit; the factory's own files stay on disk but untracked (and ignored).
+    writeFileSync(join(repo, ".git", "info", "exclude"), "*\n");
+    sh(repo, "rm", "-r", "--cached", "-q", ".");
+    sh(repo, "commit", "--amend", "-q", "--allow-empty", "-m", "init");
+    write(
+      repo,
+      ".factory/config.yaml",
+      `commands: { install: "test -f package.json && echo i >> '${installs}'", test: "test -s '${installs}'" }\n`,
+    );
+    const scaffold: Task = {
+      id: "t1",
+      title: "scaffold",
+      agent: "backend-builder",
+      deps: [],
+      files: ["package.json"],
+      description: "",
+      acceptance: [],
+    };
+    const fake = fakeAgent({
+      planner: plannerOf([scaffold]),
+      "backend-builder": (o) => {
+        write(o.cwd, "package.json", "{}\n");
+      },
+    });
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fake.runAgent, io: fakeIO().io },
+    );
+    expect(s.status).toBe("done");
+    expect(eventsOf(repo, s.id)).not.toContain("install failed");
+    expect(readFileSync(installs, "utf8")).toBe("i\n"); // installed once, before the final commands
+  });
+
   it("AC-1/AC-6: a passing task check is kept in tasks.json and costs no extra builder call", async () => {
     const repo = makeRepo();
     const fake = fakeAgent({ planner: plannerOf(withChecks({ t2: "test -f src/app.js" })) });

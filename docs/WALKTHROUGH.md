@@ -173,7 +173,7 @@ Declined findings are passed to the next reviewers so they don't keep raising th
 
 ### 5.4 The build loop (`implementPhase`, `runTask`)
 ```
-tasks.json → topoSort (stable, follows deps) → install → baseline `test` once
+tasks.json → topoSort (stable, follows deps) → install (new project: deferred until the scaffold lands) → baseline `test` once
 for each task (safePoint before each):
    before = HEAD
    runAgent(builder, task card, lockedPaths)        // test-builder: no lock
