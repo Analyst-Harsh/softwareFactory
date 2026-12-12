@@ -1,6 +1,7 @@
 {
   "name": "softwarefactory",
   "version": "0.1.0",
+  "license": "MIT",
   "description": "Multi-agent software factory CLI on the Claude Agent SDK",
   "type": "module",
   "bin": {
@@ -48,5 +49,18 @@
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   },
-  "packageManager": "pnpm@12.28.0+sha512.1dbe73bc3b975a92803cb58b5e65e761ac22e60990e6bc5b5d89b73df616eec74aaee5f83290ddd628fec2988fe869fbfb88117f68a2c86c5d125bdab7321369"
+  "packageManager": "pnpm@12.28.0+sha512.1dbe73bc3b975a92803cb58b5e65e761ac22e60990e6bc5b5d89b73df616eec74aaee5f83290ddd628fec2988fe869fbfb88117f68a2c86c5d125bdab7321369",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Analyst-Harsh/softwareFactory.git"
+  },
+  "homepage": "https://github.com/Analyst-Harsh/softwareFactory#readme",
+  "keywords": [
+    "claude",
+    "claude-agent-sdk",
+    "ai-agents",
+    "cli",
+    "code-generation",
+    "software-factory"
+  ]
 }

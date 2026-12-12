@@ -28,5 +28,5 @@ clarify → overview → plan (Elephant-Goldfish) → build in git worktrees →
 - Let agents decide what they can work out (like a project's commands). Keep safety deterministic in code:
   test locking, guardrails, the scrubbed env, the sandbox, budgets, worktrees.
 - Tests never call the real SDK: use `setQueryImpl` or a fake `runAgent`, and real git in temp folders.
-- Update README.md and docs/WALKTHROUGH.md when behaviour or layout changes.
+- Update README.md, docs/GUIDE.md and docs/WALKTHROUGH.md when behaviour or layout changes.
 - No commits unless the user asks.

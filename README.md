@@ -1,69 +1,138 @@
-# softwareFactory
+<div align="center">
 
-A TypeScript CLI that takes a one-line requirement to a reviewed, tested implementation on its own git
-branch. It runs a team of [Claude Agent SDK](https://docs.claude.com/en/api/agent-sdk/overview) agents:
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/banner-dark.svg">
+  <img src="docs/media/banner-light.svg" alt="softwareFactory: a dev team of Claude agents in your terminal" width="100%">
+</picture>
 
-**clarify → overview → you approve → Elephant-Goldfish plan → you approve → build with reviewers → you merge**
+**Turn a one-line requirement into a reviewed, tested branch — with you approving every expensive step.**
 
-- Phased, spec-first flow with a human gate before every expensive step.
-- **Elephant-Goldfish** planning: one long-context planner writes the plan, and fresh-context reviewers
-  check it until no blocking findings remain.
-- **Goldfish builders**: each task runs in a fresh agent that sees only its own task card.
-- Acceptance tests are written first and **locked**, so builders can't edit them.
-- Nothing to set up: built-in agents and workflows. Override any of them per project with a file of the same name.
-- Live terminal dashboard, plus a plain mode for CI.
+[![license](https://img.shields.io/badge/license-MIT-8b6cf6?style=flat-square)](LICENSE)
+[![node](https://img.shields.io/badge/node-%E2%89%A5%2022-3fb67a?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org)
+[![TypeScript](https://img.shields.io/badge/TypeScript-ESM-4aa8f0?style=flat-square&logo=typescript&logoColor=white)](src/)
+[![Claude Agent SDK](https://img.shields.io/badge/Claude%20Agent%20SDK-powered-d97757?style=flat-square&logo=anthropic&logoColor=white)](https://docs.claude.com/en/api/agent-sdk/overview)
+[![stars](https://img.shields.io/github/stars/Analyst-Harsh/softwareFactory?style=flat-square&color=e0a33a&logo=github)](https://github.com/Analyst-Harsh/softwareFactory/stargazers)
+
+[Install](#install) · [Quickstart](#quickstart) · [Use cases](#use-cases) · [How it works](#how-it-works) · [Guide](docs/GUIDE.md)
+
+</div>
+
+softwareFactory is a CLI that runs a team of [Claude Agent SDK](https://docs.claude.com/en/api/agent-sdk/overview)
+agents through a real development process: clarify → design → plan → build → review. You answer a few
+questions, approve the plan, and get a git branch with code, tests and a clean commit per task.
+
+<div align="center">
+<img src="docs/media/demo.gif" alt="softwareFactory building a todo CLI from an empty folder: questions, plan approval, parallel builders, 110 passing tests" width="100%">
+
+<sub>A real run, sped up where the agents work ([MP4](docs/media/demo.mp4)): questions → design → plan → build → 110 passing tests.</sub>
+</div>
+
+```bash
+factory run "todo CLI in node"     # in an empty folder: ~10 min, ~$3.40, 10 tasks, 110 passing tests
+```
+
+## Why not just ask a coding agent?
+
+A single agent session works well for small changes. For anything bigger it drifts, forgets the plan,
+edits the tests until they pass, and leaves you a large diff to trust. The factory adds the process a team
+would use:
+
+- **Spec first.** A requirements agent asks you multiple-choice questions and writes acceptance criteria.
+- **Plans reviewed by fresh eyes.** One long-context planner (the *Elephant*) writes the plan; reviewers
+  with no prior context (the *Goldfish*) check it until no blocking findings remain.
+- **You approve at gates.** Requirements, design and plan each stop for your approval, so the expensive
+  build only starts on a plan you agreed to.
+- **Tests first, and locked.** Acceptance tests are written before the code, and builders can't edit them.
+- **Small, focused builders.** Each task runs in a fresh agent that sees only its own task card, verified
+  by its own scoped check, with a commit per task. Independent tasks build in parallel.
+- **Reviewed at the end.** Code, quality and security reviewers check the full diff; blocking findings go
+  back to the builder that wrote the code.
+- **Safe by default.** Its own git worktree and branch, never merges or pushes, a sandbox, secret-free
+  environment, blocked cloud and publish commands, and a hard budget.
 
 ## Install
 
+Requires Node ≥ 22 and git. Not on npm yet, so install from source:
+
 ```bash
-npm i -g softwarefactory          # provides the `factory` command
-# or from source
-git clone <this repo> && cd softwareFactory && corepack enable && pnpm install && pnpm build && pnpm link --global
+git clone https://github.com/Analyst-Harsh/softwareFactory.git softwareFactory && cd softwareFactory
+corepack enable                   # provides pnpm
+pnpm install && pnpm build        # builds dist/cli.js
 ```
 
-Requires Node ≥ 22 and git.
+Then add a `factory` alias to your shell, so it works from any folder (`~/.zshrc`, or `~/.bashrc` for bash):
 
-**Auth:** set `ANTHROPIC_API_KEY`, or be logged in with Claude Code (`claude login`). The SDK picks
+```bash
+echo "alias factory='node \"$(pwd)/dist/cli.js\"'" >> ~/.zshrc
+source ~/.zshrc
+factory --help                    # check it works
+```
+
+To update later: `git pull && pnpm install && pnpm build` in the clone. The alias keeps working.
+
+**Auth:** set `ANTHROPIC_API_KEY`, or be logged in with Claude Code (run `claude` once and log in). The SDK picks
 up whichever is available. `run` and `resume` first check login, git identity and sandbox support, and
 stop with a clear message if something is missing.
 
 ## Quickstart
 
 ```bash
-cd ~/code/my-app                  # any project, or an empty folder for a new one
-factory run "add password reset via email"
-factory resume                    # if you paused
-git merge factory/7f3a            # you review and merge when ready
+mkdir todo-cli && cd todo-cli          # an empty folder for a new project, or cd into an existing repo
+factory run "todo CLI in node"
 ```
 
-There is no setup step. An empty folder becomes a git repo automatically. A folder with files but no git
-history asks before committing them. The factory never touches your `.gitignore`: its runtime folders are
-ignored through git's local exclude file.
+1. **Clarify:** answer a few multiple-choice questions (arrow keys + Enter), then approve `requirements.md`.
+2. **Overview:** approve the architecture (new project) or change proposal (existing repo).
+3. **Plan:** approve the plan, the tasks, and the install/build/lint/test commands the planner picked.
+4. **Build:** watch the dashboard: tests first, then the code, task by task. Press `p` to pause any time
+   and `factory resume` later.
+5. **Merge:** you get a branch to review: `git diff main...factory/<id>`, then `git merge` it yourself.
 
-1. **Clarify:** answer a few multiple-choice questions, one at a time, then approve `requirements.md`.
-2. **Overview:** the architect proposes an architecture (new project) or a change proposal (affected files,
-   migrations, risks). Approve it or request changes.
-3. **Plan:** the planner writes `plan.md` and `tasks.json` naming real files, and picks the project's
-   `install/build/lint/test` commands (CI config first). Goldfish reviewers loop with it until it passes.
-   Each task gets an optional `check`: one scoped, cheap command (for example a single test file) that the
-   planner picks. The plan gate shows them as `Checks:` (`(no check)` for a task without one). A check the
-   guardrails would block is dropped: the task is kept and a log line is written. Commands pinned in
-   `.factory/config.yaml` are shown to the planner, so checks use the same runner (e.g. `corepack pnpm …`).
-   You approve the plan, the commands and the checks on one screen.
-4. **Build:** in a new project the scaffold task runs first. Acceptance tests are written and locked, then
-   the feature tasks run, with a commit per task. Reviewers check every wave. In an existing project the suite runs once first as a **baseline**, so old failures aren't blamed
-   on builders, and a **regression gate** at the end requires everything to pass.
+At every gate: `[v]` view, `[d]` diff, `[e]` edit, `[c]` request changes, `[a]` approve, `[q]` save & quit.
+See the [guide](docs/GUIDE.md) for questions, gates, pause/resume and cleanup.
 
-   After a task, only its `check` runs. If it fails, the same builder is resumed with the command and the
-   tail of its output, up to `maxRetries`. A check whose command can't be found (exit 127) isn't retried:
-   you're asked straight away whether to skip it. At the end, `build` → `lint` → `test` run once each; a failure goes
-   to the fixer, up to `maxRetries`. The baseline-test exemption is unchanged. Project commands run
-   asynchronously, so the dashboard and pause keep working; a pause takes effect after the running command finishes.
-   Independent tasks build in parallel waves of at most `maxParallel` tasks.
-5. **Deliver:** you get a summary and a branch name: `git diff main...factory/<id>`, then merge it yourself.
+**Tip:** agents work best with a `CLAUDE.md` describing your conventions (`claude /init` creates one).
 
-**Tip:** agents work best with a `CLAUDE.md` describing your conventions. If you don't have one, run
-`claude /init` and commit it. Agents work from the last commit, so uncommitted changes aren't seen.
+## Use cases
+
+| You want to… | Run | What happens |
+|---|---|---|
+| **Start a new project** | `factory run "todo CLI in node"` in an empty folder | Scaffold first (manifest, linter, test runner), then tests, then code. The folder becomes a git repo |
+| **Add a feature to your repo** | `factory run "add password reset via email"` | A change proposal names the files it will touch; your existing tests run first as a baseline and must stay green |
+| **Fix a bug** | `factory run -w bugfix "deleting a missing todo crashes"` | Shorter flow: the first task is a failing test that reproduces the bug, then the fix |
+| **Refactor safely** | `factory run -w refactor "split storage into its own module"` | No new behaviour; the existing suite must stay green |
+| **Fit your team's process** | add `.factory/workflows/hotfix.yaml`, run `-w hotfix` | Reorder or drop phases, add gates, swap agents or models, all in YAML and Markdown |
+| **Run unattended** | `factory run --answers answers.yaml "…"` | Pre-recorded answers and `autoApprove: true`, plain log output |
+
+It works on any language the agents can build and test: the planner reads your CI config and manifests
+to pick the commands (`npm test`, `pytest`, `go test ./...`, …) and shows them for approval.
+
+## Workflows
+
+```
+feature (default)  clarify ─► ✋ ─► overview ─► ✋ ─► plan (Elephant ⇄ Goldfish) ─► ✋ ─► build ─► you merge
+bugfix             clarify ─► plan: reproduction test first ─► ✋ ─► build ─► you merge
+refactor           plan ─► ✋ ─► build (behaviour unchanged, suite green) ─► you merge
+
+build = tests written & locked ─► tasks (parallel where independent), each verified by its own check
+        ─► build/lint/test once ─► code, quality & security review ─► fixes ─► branch factory/<id>
+```
+
+✋ = a gate where you approve, edit or request changes. Workflows are plain YAML in
+[`.factory/workflows/`](.factory/workflows); copy one into your project to change it.
+
+## What it costs
+
+Real runs, on Claude API pricing (budgets cap every run; the default feature budget is $50):
+
+| Run | Result | Cost |
+|---|---|---|
+| New project: `todo CLI in node` (the demo above, TypeScript) | 10 tasks, 110 passing tests, all reviewers pass | $3.39 |
+| New project: `todo CLI in node` (an earlier run, JavaScript) | 9 tasks, 91 passing tests, lint clean, 0 retries | $3.28 |
+| This repo: per-task check commands (TypeScript, ~170 tests) | 9 tasks, 15 files, +554 lines | $5.40 |
+| This repo: regenerate the plan after an edit at the gate | 4 tasks, 7 files, +274 lines | $3.60 |
+
+The cost so far is always on screen, and `factory status` lists cost and tokens per run.
 
 ## Commands
 
@@ -75,237 +144,27 @@ ignored through git's local exclude file.
 | `factory config [-w name]` | Show the effective settings for a workflow: built-in or project file, commands, sandbox, guardrails, agents. |
 | `factory status` | List runs with status, phase, cost and the reason for any pause. |
 | `factory gui` | Local web view of a run's live event stream. |
-| `factory clean [id] [--all] [--yes]` | Remove finished runs: worktree, branch and run record. See [Cleaning up](#cleaning-up). |
+| `factory clean [id] [--all] [--yes]` | Remove finished runs: worktree, branch and run record. See [Cleaning up](docs/GUIDE.md#cleaning-up). |
 
 Useful flags: `--plain` (no dashboard; for CI and pipes), and `--answers answers.yaml` (non-interactive:
 pre-recorded answers plus `autoApprove: true`).
 
-## Where you step in
+## Safety
 
-**Questions.** Interactive agents ask 1-4 multiple-choice questions per batch. The dashboard shows them
-**one at a time** (`Q2/4`). Pick with the arrow or number keys, and use space to toggle in multi-select.
-Every question also offers *Other (type answer)* and *Let the agent decide*. A review screen at the end
-lets you change any answer before it is sent. Each phase sets its own cap on question rounds.
+Every run works in its own git worktree on branch `factory/<id>`, so your branch and working tree are never
+touched, and the factory never merges or pushes. Agents get only the tools their role needs, run Bash in a
+sandbox with network limited to package registries, start with secrets removed from the environment, and
+can't read `.env` or cloud credentials or run cloud, deploy or publish commands. Locked tests, capped retries
+and a hard budget keep a run from going in circles. Details: [Guardrails](docs/GUIDE.md#guardrails).
 
-**Gates.** Before moving on, the run stops at each gate with a summary, the cost so far, reviewer status
-and a clickable path to the artifact:
+## How it works
 
-| Key | Action |
-|---|---|
-| `v` | View the document (rendered markdown, or `$PAGER`) |
-| `d` | Diff against the previous revision |
-| `e` | Edit in `$EDITOR`. At the plan gate, approving an edited plan sends it back to the planner, which regenerates the tasks (and their checks), gets reviewed again and returns to the gate (`d` diffs against your edit). At other gates the edited file is approved as-is |
-| `c` | Request changes: your notes go back to the **same** agent session, and a new revision comes back to the gate |
-| `a` | Approve |
-| `q` | Save and quit. `factory resume` returns to this exact gate |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/pipeline-dark.svg">
+  <img src="docs/media/pipeline-light.svg" alt="Six steps: clarify, design, plan, build, review, merge. You approve after clarify, design and plan, and you merge the branch." width="100%">
+</picture>
 
-Every revision is kept (`plan.v1.md`, `plan.v2.md`, …) in `.factory/runs/<id>/artifacts/`.
-
-## Pause and resume
-
-Press `p` (or Ctrl-C, then confirm) to pause. The run stops at the next **safe point**:
-
-- between phases,
-- at a gate,
-- after a task's commit.
-
-State lives in `.factory/runs/<id>/state.json`, written atomically. On `factory resume`, the run continues
-from the saved phase. If it was mid-build, the worktree resets to the last task commit and that task runs
-again. Planner and clarify sessions resume their SDK conversation, so context is not lost. Hitting the
-run budget also pauses the run cleanly.
-
-## Cleaning up
-
-**Auto-removal.** When a run succeeds, its worktree is removed and the branch `factory/<id>` is kept. The
-summary says the branch is ready to review and shows `git diff <base>...factory/<id>`. If the worktree has
-uncommitted changes it is kept, and the summary says why. `factory status` shows `(removed)` for removed
-worktrees. Paused and failed runs keep their worktree.
-
-**`factory clean [id] [--all] [--yes]`** picks failed runs and runs whose branch is merged (an ancestor of
-the current HEAD). Paused and running runs are picked only with `--all`; `clean <id>` on one of them also
-needs `--all`. For each run it removes the worktree, the branch, any leftover `factory/<id>-*` task
-worktrees and branches, and the run record, so the run disappears from `status` and `gui`.
-
-Unmerged work (commits not on HEAD, or uncommitted changes) is never deleted silently: `clean` asks in a
-terminal, skips the run without one, and deletes it with `--yes`.
-
-Caveats:
-- Squash- or rebase-merged branches count as unmerged. Use `--yes` or `clean <id>`.
-- Run `clean` from the main checkout, not from inside a worktree.
-
-## Configuration
-
-Nothing is required. Everything below is an optional file in **your project**; the built-ins ship in the
-package at the same paths, so a file of the same name replaces one:
-
-| File in your project | Effect |
-|---|---|
-| `CLAUDE.md` | Your conventions. Every agent reads it (create one with `claude /init`) |
-| `.factory/config.yaml` | **The** settings file, for every workflow: `commands`, `budgetUsd`, `maxParallel`, `lockedPaths`, `sandbox` |
-| `.claude/agents/<name>.md` | Same name replaces a built-in agent; a new name adds one for your workflows |
-| `.factory/workflows/<name>.yaml` | Same name replaces a built-in workflow; a new name adds one (`factory run -w <name>`) |
-| `.claude/settings.json` | Your own deny rules; they add to the factory's guardrails |
-| `.worktreeinclude` | Gitignored local files (like `.env`) to copy into each run's worktree |
-
-Run `factory config` to see what a run will use.
-
-```yaml
-# .factory/config.yaml (all keys optional)
-commands:                      # pin any of these; the planner picks the rest and shows them for approval
-  install: pnpm install --frozen-lockfile
-  test: pnpm test
-budgetUsd: 30                  # beats the workflow's budget
-maxParallel: 3                 # most tasks built in parallel per wave (default 2)
-lockedPaths: [spec/, "re:Test\\.java$"]    # only if your tests live outside the default layout
-sandbox:
-  enabled: true                # false = opt out (not recommended)
-  allowedDomains: [registry.npmjs.org, npm.my-company.dev]
-```
-
-| Key | Default | Meaning |
-|---|---|---|
-| `commands.{install,build,lint,test}` | chosen by the planner | Commands the engine runs. Pinned keys win over the planner's, one by one |
-| `budgetUsd` | the workflow's (`50` feature, `15` bugfix, `25` refactor) | Hard cap for the whole run |
-| `maxParallel` | `2` | The most tasks that build at once in one wave. The phase's `parallel: false` still forces one at a time |
-| `lockedPaths` | `tests/`, `test/`, `__tests__/`, JS/TS `*.test\|spec.*`, Go `*_test.go`, Python `test_*.py` / `*_test.py` | Paths builders may not modify. `dir/` = folder, plain = exact path, `re:` = regex. Agents with `canEditTests: true` (the test-builder) are exempt |
-| `sandbox.enabled` | `true` | Bash sandbox for agents. Fails closed: if it can't start, the run stops |
-| `sandbox.allowedDomains` | npm, PyPI, GitHub (from `.claude/guardrails.json`) | Network allow-list inside the sandbox; replaces the default list |
-
-### Worktree files: `.worktreeinclude`
-
-Each run works in a fresh git worktree, so gitignored local files (`.env`, local config) aren't there.
-List them in `.worktreeinclude` (gitignore syntax, same as Claude Code). A file is copied only if it is
-listed **and** gitignored. Keep it to small files: dependencies are installed by the `install` command.
-
-```
-.env
-config/local.json
-```
-
-The engine's install, build and test commands can read these files. Agents can't: their reads of `.env`
-are denied (see Guardrails).
-
-### Workflow: `.factory/workflows/<name>.yaml`
-
-| Field | Default | Meaning |
-|---|---|---|
-| `name`, `description` | – | Labels |
-| `budgetUsd` | `50` | Hard cap for the whole run (`.factory/config.yaml` wins) |
-| `phases` | – | Ordered list, at least one |
-
-A workflow holds only its phases and budget. `commands`, `lockedPaths` or `sandbox` left in a workflow file
-are ignored with a warning: they belong in `.factory/config.yaml`.
-
-Phase types (each needs a unique `id`):
-
-| `type` | Fields (defaults) |
-|---|---|
-| `agent` | `agent`, `output` (artifact name), `inputs` (`[]`), `interactive` (`false`), `maxQuestionRounds` (`3`) |
-| `gate` | `show` (artifact name), `title` |
-| `egm` | `elephant`, `goldfish` (≥1), `inputs` (`[requirements.md, overview.md]`), `output` (`plan.md`, plus `tasks.json`), `maxRounds` (`3`) |
-| `implement` | `builders` (≥1, allowed `task.agent` values), `testBuilder` (`test-builder`), `reviewers` (`[]`), `fixer` (`backend-builder`), `maxRetries` (`2`), `parallel` (`true`) |
-
-Shipped workflows:
-
-- **feature**: clarify → approve requirements → overview → approve overview → plan (EGM) → approve plan → build.
-- **bugfix**: clarify (at most 2 rounds) → plan, whose first task is a failing reproduction test,
-  reviewed by code-reviewer → approve → build. $15 budget.
-- **refactor**: plan (EGM) → approve → build. Behavior must not change, and the existing suite must stay
-  green. $25 budget.
-
-### Agents: `.claude/agents/<name>.md`
-
-These are standard Claude Code agent files: YAML frontmatter, and a markdown body that becomes the
-system prompt (appended to the Claude Code preset).
-
-| Frontmatter | Meaning |
-|---|---|
-| `name` | Agent name used in workflows (defaults to the file name) |
-| `description` | One line, for humans |
-| `tools` | Comma list or YAML list. Only these tools are allowed; everything else is denied and logged. No `tools:` line = all tools (as in Claude Code) |
-| `model` | `opus`, `sonnet`, `haiku`, a full model id, or `inherit` |
-| `maxTurns` | Turn cap per call |
-| `budgetUsd` | Cost cap per call |
-
-The 11 built-in agents (in the package's `.claude/agents/`):
-
-| Agent | Role | Model |
-|---|---|---|
-| requirements | Asks questions, writes EARS acceptance criteria | opus |
-| architect | Writes the overview or change proposal | opus |
-| planner | The Elephant: writes the plan, the goldfish task cards and picks the commands | opus |
-| ai-architect-reviewer | Goldfish: soundness, feasibility, decomposition | opus |
-| security-reviewer | OWASP, authn/z, secrets, unsafe defaults (plans and diffs) | opus |
-| code-reviewer | Correctness, edge cases, contract mismatches | sonnet |
-| quality-reviewer | Maintainability, duplication, test quality | haiku |
-| test-builder | Writes acceptance and regression tests first; the only agent that edits tests | sonnet |
-| backend-builder | APIs, data, validation; scaffold; default fixer | sonnet |
-| uiux-builder | Accessible, responsive UI | sonnet |
-| infra-builder | Docker, CI, IaC; never deploys | sonnet |
-
-Document agents return `{summary, body}`, and reviewers return `{verdict, findings[{severity, file, issue, fix}]}`.
-Severity: **P0** breaks or is exploitable or loses data, **P1** must be fixed before proceeding, **P2**
-should fix, **P3** nit. Only P0 and P1 block.
-
-### Customising
-
-- **Change a model or budget:** put your own copy of the agent in `.claude/agents/` and edit its frontmatter, e.g. `model: claude-opus-5-5[1m]` on the
-  planner for 1M context.
-- **Change behavior:** edit the agent's prompt body. Project-wide rules belong in `CLAUDE.md`, which all
-  agents read.
-- **Swap an agent:** write `.claude/agents/my-reviewer.md` and put `my-reviewer` in a workflow's
-  `goldfish` or `reviewers`.
-- **Reorder or remove phases:** edit the YAML, e.g. drop the overview gate, or add a gate after build.
-- **New workflow:** copy a built-in one (from `.factory/workflows/` in the package) to your
-  `.factory/workflows/hotfix.yaml` and run `factory run -w hotfix "..."`.
-
-Unknown agent names fail fast when the workflow loads.
-
-## Guardrails
-
-- **Own branch and worktree:** every run works in `.factory/worktrees/<id>` on branch `factory/<id>`.
-  Your branch and working tree are never touched.
-- **Never merges or pushes:** you review and merge.
-- **Test locking:** a hook denies Write/Edit on `lockedPaths`. After each task, the git diff is checked
-  too, which also catches edits made through Bash. A builder that disputes a test explains why, and you
-  or the test-builder decide.
-- **Least-privilege tools:** each agent gets only the tools in its frontmatter (all tools if it has no `tools:` line).
-- **Guardrails file: [`.claude/guardrails.json`](.claude/guardrails.json).** It's a normal Claude
-  settings file, given to every factory agent as an extra settings layer:
-  - `permissions.deny` blocks reading secret files (`.env`, `~/.aws`, `~/.ssh`, `~/.npmrc`…) and Bash
-    commands that touch the cloud or publish (`aws`, `gcloud`, `az`, `kubectl`, `helm`,
-    `terraform apply`, `docker push`, `npm publish`, `ssh`…). `git` and `gh` are allowed.
-  - `sandbox` turns the Bash sandbox on, fails closed and limits the network. It blocks reading the same
-    secret paths as the `Read(...)` rules.
-
-  Deny rules from every layer combine, so **to add your own, put them in your project's normal
-  `.claude/settings.json`**, e.g. `"permissions": {"deny": ["Bash(./deploy.sh:*)"]}`. Your project can add
-  rules but can't remove these. A hook also applies the `Bash(...)` rules inside `bash -c "…"`, pipes and
-  full paths, which Claude Code's own matching misses. It's a word match, so the scrubbed environment and
-  the sandbox are the real guarantee. `factory config` prints the active list.
-
-  This repo's own [`.claude/settings.json`](.claude/settings.json) holds the same deny rules, so a Claude
-  Code session working on the factory follows them too (a test keeps the two lists identical). It isn't
-  published, and it has no sandbox block.
-- **Scrubbed environment:** agent processes (and their Bash) start without these variables:
-  - `AWS_*`, `AZURE_*`, `ARM_*`, `CLOUDSDK_*`, `VAULT_*`
-  - `GOOGLE_APPLICATION_CREDENTIALS`, `KUBECONFIG`, `DOCKER_CONFIG`, `DOCKER_AUTH_CONFIG`, `SSH_AUTH_SOCK`
-  - anything ending in `_TOKEN`, `_SECRET`, `_PASSWORD`, `_API_KEY`, `_ACCESS_KEY` or `_PRIVATE_KEY`
-
-  `ANTHROPIC_*` and `CLAUDE_*` are kept so the agent can authenticate, plus `AWS_*` when Claude runs on
-  Bedrock (`CLAUDE_CODE_USE_BEDROCK`) or Google credentials on Vertex. The engine's build, lint and test
-  commands get the same scrubbed environment, because they run code the builders wrote. Only an `install`
-  command you pinned in `.factory/config.yaml` gets your full environment, since private registries need a
-  token (`SCRUBBED_ENV` in `src/agent.ts`).
-- **Budgets:** a run-wide `budgetUsd` plus a per-call `budgetUsd` for each agent. The cost so far is
-  always on screen.
-- **Capped retries:** failing tests or P0/P1 findings go to the fixer up to `maxRetries` times. After
-  that, you decide.
-- **Sandbox:** Bash runs sandboxed, with network limited to package registries. It **fails closed**: on a
-  machine without sandbox support (native Windows, WSL1, Linux without `bubblewrap` and `socat`) agent calls
-  fail with an error instead of running unsandboxed. Opt out explicitly with `sandbox.enabled: false` in `.factory/config.yaml`.
-
-## Architecture
+Under the hood:
 
 ```
                          ┌──────────────────────────────┐
@@ -324,11 +183,13 @@ Unknown agent names fail fast when the workflow loads.
                      └── P0/P1 fixes ──┤ [Goldfish: ai-architect-reviewer,
                        (may decline    │  security-reviewer] fresh, see only docs
                         with reason)   ▼  pass, or maxRounds ─► GATE (open findings shown)
-   4 Build       scaffold task alone → tasks in order on factory/<run> branch
+   4 Build       scaffold task first → tasks in order on factory/<run> branch
+                 (independent tasks: parallel worktrees, ≤ maxParallel, merged back)
                  [test-builder] writes acceptance tests → tests are locked
-                 [uiux | backend | infra builder] task card only → commit
-                     └─► lint+test (code) → wave review [code, quality, security]
-                         P0/P1 → retry (max 2) → escalate to user
+                 [uiux | backend | infra builder] task card only → task check → commit
+                     └─► fail → same builder retries (max 2) → escalate to user
+                 end: build → lint → test once → review [code, quality, security]
+                         P0/P1 → owning builder or fixer (max 2) → escalate to user
    5 Deliver     summary + branch name → user merges
    ────────────────────────────────────────────────────────────────────────
                              ▼ every event
@@ -337,7 +198,12 @@ Unknown agent names fail fast when the workflow loads.
         `factory gui` = web page tailing events.jsonl over SSE
 ```
 
-See [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md) for a guided tour of the code.
+
+
+## Docs
+
+- [Guide](docs/GUIDE.md): questions and gates, pause and resume, cleanup, configuration, agents, guardrails
+- [Walkthrough](docs/WALKTHROUGH.md): a guided tour of the code
 
 ## Development
 
@@ -363,3 +229,20 @@ src/                       cli.ts commands · config.ts loading · engine.ts pha
                            git.ts · state.ts · prompts.ts · ui/ dashboard and GUI
 test/                      vitest: fake SDK stream, fake HumanIO, real git in temp repos
 ```
+
+## License
+
+[MIT](LICENSE)
+
+<div align="center">
+
+**If softwareFactory saves you time, a ⭐ helps others find it.**
+
+[![Star on GitHub](https://img.shields.io/badge/Star%20on%20GitHub-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com/Analyst-Harsh/softwareFactory)
+[![Share on LinkedIn](https://img.shields.io/badge/Share%20on%20LinkedIn-0A66C2?style=for-the-badge&logo=linkedin&logoColor=white)](https://www.linkedin.com/sharing/share-offsite/?url=https%3A%2F%2Fgithub.com%2FAnalyst-Harsh%2FsoftwareFactory)
+[![Share on X](https://img.shields.io/badge/Share%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white)](https://twitter.com/intent/tweet?text=softwareFactory%3A%20a%20dev%20team%20of%20Claude%20agents%20that%20clarifies%2C%20plans%2C%20builds%2C%20tests%20and%20reviews%20from%20one%20command&url=https%3A%2F%2Fgithub.com%2FAnalyst-Harsh%2FsoftwareFactory)
+[![Follow @Analyst-Harsh](https://img.shields.io/github/followers/Analyst-Harsh?label=Follow%20%40Analyst-Harsh&style=for-the-badge&logo=github&color=8b6cf6)](https://github.com/Analyst-Harsh)
+
+<sub>MIT © Harshit Goyal</sub>
+
+</div>

@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="228" viewBox="0 0 1280 228" role="img" aria-labelledby="t d">
+  <title id="t">How softwareFactory works</title>
+  <desc id="d">Six steps: clarify, design, plan, build, review, merge. You approve after clarify, design and plan, and you merge the branch.</desc>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#5b6385"/></marker>
+    <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1.2" fill="#5b6bd6" fill-opacity="0.10"/></pattern>
+  </defs>
+  <rect width="1280" height="228" rx="16" fill="#f7f8fc"/>
+  <rect width="1280" height="228" rx="16" fill="url(#dots)"/>
+  <g font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif'>
+    <text x="40" y="44" fill="#141a33" font-size="20" font-weight="800">How it works</text>
+    <text x="1240" y="44" fill="#5b6385" font-size="14" text-anchor="end">every step runs in a git worktree · budget-capped · tests locked</text>
+    <g transform="translate(40 70)">
+      <rect width="176" height="132" rx="14" fill="#ffffff" stroke="#22c3e6" stroke-opacity="0.6" stroke-width="1.5"/>
+      <circle cx="28" cy="30" r="14" fill="#22c3e6" fill-opacity="0.16"/><text x="28" y="35" fill="#22c3e6" font-size="14" font-weight="800" text-anchor="middle">1</text>
+      <text x="52" y="36" fill="#141a33" font-size="19" font-weight="700">Clarify</text>
+      <text x="18" y="76" fill="#5b6385" font-size="14">multiple-choice</text><text x="18" y="96" fill="#5b6385" font-size="14">questions</text>
+      <text x="18" y="120" fill="#e0a33a" font-size="12" font-weight="700">✋ you approve</text>
+    </g><path d="M220 136h18" stroke="#5b6385" stroke-width="2" marker-end="url(#arr)"/><g transform="translate(242 70)">
+      <rect width="176" height="132" rx="14" fill="#ffffff" stroke="#4aa8f0" stroke-opacity="0.6" stroke-width="1.5"/>
+      <circle cx="28" cy="30" r="14" fill="#4aa8f0" fill-opacity="0.16"/><text x="28" y="35" fill="#4aa8f0" font-size="14" font-weight="800" text-anchor="middle">2</text>
+      <text x="52" y="36" fill="#141a33" font-size="19" font-weight="700">Design</text>
+      <text x="18" y="76" fill="#5b6385" font-size="14">architecture or</text><text x="18" y="96" fill="#5b6385" font-size="14">change proposal</text>
+      <text x="18" y="120" fill="#e0a33a" font-size="12" font-weight="700">✋ you approve</text>
+    </g><path d="M422 136h18" stroke="#5b6385" stroke-width="2" marker-end="url(#arr)"/><g transform="translate(444 70)">
+      <rect width="176" height="132" rx="14" fill="#ffffff" stroke="#8b6cf6" stroke-opacity="0.6" stroke-width="1.5"/>
+      <circle cx="28" cy="30" r="14" fill="#8b6cf6" fill-opacity="0.16"/><text x="28" y="35" fill="#8b6cf6" font-size="14" font-weight="800" text-anchor="middle">3</text>
+      <text x="52" y="36" fill="#141a33" font-size="19" font-weight="700">Plan</text>
+      <text x="18" y="76" fill="#5b6385" font-size="14">Elephant writes,</text><text x="18" y="96" fill="#5b6385" font-size="14">Goldfish review</text>
+      <text x="18" y="120" fill="#e0a33a" font-size="12" font-weight="700">✋ you approve</text>
+    </g><path d="M624 136h18" stroke="#5b6385" stroke-width="2" marker-end="url(#arr)"/><g transform="translate(646 70)">
+      <rect width="176" height="132" rx="14" fill="#ffffff" stroke="#e0a33a" stroke-opacity="0.6" stroke-width="1.5"/>
+      <circle cx="28" cy="30" r="14" fill="#e0a33a" fill-opacity="0.16"/><text x="28" y="35" fill="#e0a33a" font-size="14" font-weight="800" text-anchor="middle">4</text>
+      <text x="52" y="36" fill="#141a33" font-size="19" font-weight="700">Build</text>
+      <text x="18" y="76" fill="#5b6385" font-size="14">tests first, then</text><text x="18" y="96" fill="#5b6385" font-size="14">parallel tasks</text>
+      
+    </g><path d="M826 136h18" stroke="#5b6385" stroke-width="2" marker-end="url(#arr)"/><g transform="translate(848 70)">
+      <rect width="176" height="132" rx="14" fill="#ffffff" stroke="#3fb67a" stroke-opacity="0.6" stroke-width="1.5"/>
+      <circle cx="28" cy="30" r="14" fill="#3fb67a" fill-opacity="0.16"/><text x="28" y="35" fill="#3fb67a" font-size="14" font-weight="800" text-anchor="middle">5</text>
+      <text x="52" y="36" fill="#141a33" font-size="19" font-weight="700">Review</text>
+      <text x="18" y="76" fill="#5b6385" font-size="14">3 reviewers on</text><text x="18" y="96" fill="#5b6385" font-size="14">the full diff</text>
+      
+    </g><path d="M1028 136h18" stroke="#5b6385" stroke-width="2" marker-end="url(#arr)"/><g transform="translate(1050 70)">
+      <rect width="176" height="132" rx="14" fill="#ffffff" stroke="#141a33" stroke-opacity="0.6" stroke-width="1.5"/>
+      <circle cx="28" cy="30" r="14" fill="#141a33" fill-opacity="0.16"/><text x="28" y="35" fill="#141a33" font-size="14" font-weight="800" text-anchor="middle">6</text>
+      <text x="52" y="36" fill="#141a33" font-size="19" font-weight="700">Merge</text>
+      <text x="18" y="76" fill="#5b6385" font-size="14">your branch,</text><text x="18" y="96" fill="#5b6385" font-size="14">your call</text>
+      <text x="18" y="120" fill="#e0a33a" font-size="12" font-weight="700">✋ you merge</text>
+    </g>
+  </g>
+</svg>
