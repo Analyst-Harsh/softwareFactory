@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { lengthProblems, PLAN_SECTIONS, planFormatProblems } from "../src/prompts.js";
+import { lengthProblems, limitText, PLAN_SECTIONS, planFormatProblems } from "../src/prompts.js";
 import { errorEntry } from "../src/state.js";
 import type { FactoryEvent } from "../src/types.js";
 import { editorCommand } from "../src/ui/files.js";
@@ -19,6 +19,13 @@ describe("plan format", () => {
     expect(lengthProblems("requirements.md", "word ".repeat(2000))).toHaveLength(1);
     expect(lengthProblems("notes.md", "x\n".repeat(900))).toEqual([]); // no limit set
     expect(planFormatProblems(good + "x\n".repeat(150))).toHaveLength(1);
+  });
+
+  it("asks for a fifth less than it accepts, because agents run over", () => {
+    expect(limitText("requirements.md")).toContain("80 lines and 960 words");
+    expect(lengthProblems("requirements.md", "word ".repeat(1200))).toEqual([]);
+    expect(lengthProblems("requirements.md", "word ".repeat(1400))[0]).toContain("960 words");
+    expect(limitText("notes.md")).toBe("");
   });
 
   it("names what is missing or out of order", () => {

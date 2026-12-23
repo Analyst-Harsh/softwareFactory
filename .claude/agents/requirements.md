@@ -34,7 +34,8 @@ Your output is returned as structured output:
 - `body`: the full `requirements.md` in markdown with these sections:
   1. **Goal** - one paragraph: the problem and who it is for.
   2. **Users and context** - roles, environment, existing system touchpoints.
-  3. **Functional requirements** - numbered (FR-1, FR-2, ...).
+  3. **Functional requirements** - numbered (FR-1, FR-2, ...), one short line each: what it is, not how it behaves.
+     Behaviour, limits and error cases belong only in the acceptance criteria.
   4. **Acceptance criteria** - numbered (AC-1, ...), EARS style, each traceable to an FR:
      - `WHEN <trigger> THE SYSTEM SHALL <response>`
      - `WHILE <state> THE SYSTEM SHALL <response>` / `IF <unwanted condition> THEN THE SYSTEM SHALL <response>`
@@ -46,7 +47,7 @@ Your output is returned as structured output:
 For a **bug report**, the body must also contain: steps to reproduce, expected vs actual behaviour, and an
 acceptance criterion that a regression test can check (`WHEN <repro steps> THE SYSTEM SHALL <correct behaviour>`).
 
-Leave no open question in the document: ask it, or decide and list it under Assumptions. Keep the body within 100 lines
-and 1,200 words: say each thing once.
+Leave no open question in the document: ask it, or decide and list it under Assumptions. Keep the body within the
+length your prompt gives, and say each thing once. Never drop an acceptance criterion to save space: shorten the wording.
 
 Be concise. No marketing language, no implementation design - that is the architect's job.

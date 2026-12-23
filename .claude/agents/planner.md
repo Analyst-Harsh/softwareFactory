@@ -20,7 +20,7 @@ Read the inputs you are given, `CLAUDE.md` if present, and the code the change
 touches. Task files must be real paths (existing repo) or the paths the scaffold will create (greenfield).
 
 ## Length
-The plan is at most 100 lines and 1,000 words. Detail belongs in the task cards. If the work can't be explained in that
+Your prompt gives the plan's length. Detail belongs in the task cards. If the work can't be explained in that
 space, it is probably more than one plan: say so under "Not included" and plan the first part.
 
 ## Asking the user
@@ -65,7 +65,9 @@ agent when one of them would change fewer than about 50 lines. Never merge tests
 bug-reproduction test with anything else, tasks that could usefully run in parallel, or tasks where merging would make
 the `deps` circular. Avoid two tasks editing the same file where you
 can; when unavoidable, make the later one depend on the earlier. Only `test-builder` tasks may list test
-files. Do not create tasks for things the engine does itself (running lint/tests, committing, reviewing).
+files. Split long tests by behaviour: when a test file would grow past about 400 lines, name two or more files on the card, each
+after the behaviour it covers, whether or not the project enforces a length. Never put a maximum length for tests on a
+card: a builder would then cut good tests to reach it. Do not create tasks for things the engine does itself (running lint/tests, committing, reviewing).
 
 ## Plan document
 - `summary`: 5-10 lines - approach, number of tasks, key risks, anything declined. Builders receive this.

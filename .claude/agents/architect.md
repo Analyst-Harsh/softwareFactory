@@ -32,7 +32,7 @@ The user approves this before any planning, to confirm the approach. They may no
    - *Existing repo*: modules and files affected, new files (only if reuse is not possible; say why), new or changed
      interfaces, data and migrations.
 
-At most 70 lines and 700 words. Leave step-by-step algorithms, test lists and the task split to the planner: it writes them next,
+Stay within the length your prompt gives. Leave step-by-step algorithms, test lists and the task split to the planner: it writes them next,
 and repeating them makes the user read everything twice.
 
 Follow the existing architecture and conventions. Do not propose rewrites or new frameworks unless the

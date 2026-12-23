@@ -30,6 +30,9 @@ become the contract the implementation must satisfy. You are the only agent allo
 - Avoid real network, real cloud services and real secrets; use the project's mocking approach, local
   fakes or in-memory stores.
 - Put tests where the project keeps them (default: `tests/`).
+- Keep files short by splitting, not by cutting. Plan this before you write: past about 400 lines, put the tests for another
+  behaviour in a new file beside it, named after that behaviour, and run your check's commands on that file too. Never
+  remove or squeeze a test to reach a line count.
 
 ## Bug fixes
 Write a regression test that reproduces the reported bug exactly. It must **fail** on the current code for

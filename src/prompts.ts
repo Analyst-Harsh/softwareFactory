@@ -159,9 +159,12 @@ const LIMITS: Record<string, { lines: number; words: number }> = {
   "plan.md": { lines: 100, words: 1000 },
 };
 
-const limitText = (doc: string) => {
+/** What an agent is asked for: a fifth less than the limit, because it can't count its words and runs over. */
+export const limitText = (doc: string) => {
   const l = LIMITS[doc];
-  return l ? `at most ${l.lines} lines and ${l.words} words, tables and diagram included` : "";
+  return l
+    ? `at most ${l.lines * 0.8} lines and ${l.words * 0.8} words, tables and diagram included`
+    : "";
 };
 
 /** Too long by more than 10%? A small overrun is not worth paying for a rewrite. */
@@ -172,7 +175,7 @@ export function lengthProblems(doc: string, body: string): string[] {
   const words = body.split(/\s+/).filter(Boolean).length;
   if (lines <= l.lines * 1.1 && words <= l.words * 1.1) return [];
   return [
-    `too long: ${lines} lines and ${words} words; the limit is ${l.lines} lines and ${l.words} words`,
+    `too long: ${lines} lines and ${words} words; the limit is ${l.lines} lines and ${l.words} words, so aim for ${limitText(doc)}`,
   ];
 }
 
@@ -299,7 +302,7 @@ export function taskCard(
   const check = task.check
     ? `Verify your work only with: \`${task.check}\`\n${WRONG_CHECK}`
     : "No check command: verify by reading your change.";
-  return `# Task card\n\`\`\`json\n${JSON.stringify(task, null, 2)}\n\`\`\`\n\n# Plan summary\n${planSummary}\n\n# Check\n${check}\n\n# Project commands (run by the factory once at the end; do not run them yourself)\n${cmds || "(none configured)"}\n\n# Rules\n- Do only this task; stay within its files where possible.\n- Do not run the full build, lint or test suite.\n${tests}\n- Do not commit, merge or push; the factory commits for you.\n- ${CANT_FIX}\n- Finish with a short summary of what you changed.`;
+  return `# Task card\n\`\`\`json\n${JSON.stringify(task, null, 2)}\n\`\`\`\n\n# Plan summary\n${planSummary}\n\n# Check\n${check}\n\n# Project commands (run by the factory once at the end; do not run them yourself)\n${cmds || "(none configured)"}\n\n# Rules\n- Do only this task; stay within its files where possible.\n- Print at most about 25,000 characters per command, e.g. when you read several files at once: longer output is cut off and you would have to read it again.\n- Do not run the full build, lint or test suite.\n${tests}\n- Do not commit, merge or push; the factory commits for you.\n- ${CANT_FIX}\n- Finish with a short summary of what you changed.`;
 }
 
 /** The planner writes checks without being able to run them, so one can be wrong. */

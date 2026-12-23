@@ -38,6 +38,7 @@ questions: "Choices made for you" lists what is already settled, and approving a
 Risks, Not included, Technical details. Only the last section is technical. The factory checks this and sends a
 plan back to the planner once if a section or the diagram is missing. Overviews are
 kept to 70 lines and 700 words, plans to 100 lines and 1,000 words; a longer one is sent back once to be shortened.
+Requirements may have 100 lines and 1,200 words. Agents are asked for a fifth less, because they can't count words.
 Diagrams are Mermaid: in VS Code open the
 preview (`Cmd+Shift+V` / `Ctrl+Shift+V`) with a Mermaid extension installed.
 
@@ -332,6 +333,8 @@ Unknown agent names fail fast when the workflow loads.
   one doesn't fit, none are applied and the planner is asked again; after that, you decide.
 - **Smaller code reviews:** lock files are listed for every reviewer, not shown. The code reviewer sees everything else in
   every round. Your own reviewers do too, unless their agent file sets `skipTests` or `onlyNewChanges`.
+- **Long tests are split, not cut:** the planner splits test files that would pass about 400 lines by behaviour, and test
+  builders never remove a test to reach a line count.
 - **Checks after review fixes:** the final commands run again after every round of review fixes, before the next review.
   If the builders changed nothing, you decide instead of paying for another review. A failure you accept isn't
   fixed again in that session, but a new error in the same command is.
