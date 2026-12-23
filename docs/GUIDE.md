@@ -270,6 +270,10 @@ Unknown agent names fail fast when the workflow loads.
   commands get the same scrubbed environment, because they run code the builders wrote. Only an `install`
   command you pinned in `.factory/config.yaml` gets your full environment, since private registries need a
   token (`SCRUBBED_ENV` in `src/agent.ts`).
+- **No account connectors:** agents do not load the connectors of your claude.ai account. To allow them, start the
+  factory with `ENABLE_CLAUDEAI_MCP_SERVERS=true`.
+- **Short cache:** agents use the 5-minute prompt cache, because they finish in minutes and the 1-hour cache costs 60%
+  more to write. `FORCE_PROMPT_CACHING_5M=0` goes back to Claude Code's default.
 - **Budgets:** a run-wide `budgetUsd` plus a per-call `budgetUsd` for each agent. The cost so far is
   always on screen.
 - **Capped retries:** a failing task check goes back to its builder, and a failing final command or P0/P1

@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Options, PermissionResult, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { runAgent, scrubEnv, setQueryImpl } from "../src/agent.js";
 import { DEFAULT_LOCKED_PATHS, isLockedPath, parseAgentFile } from "../src/config.js";
 import {
@@ -272,6 +272,35 @@ describe("runAgent", () => {
     expect(
       await hook.hooks[0]({ tool_input: { file_path: "src/a.ts" } } as never, "id", sig),
     ).toEqual({});
+  });
+
+  it("starts agents with the 5-minute cache and without claude.ai connectors, unless you set them", async () => {
+    const envs: Options["env"][] = [];
+    setQueryImpl(async function* ({ options }) {
+      envs.push(options?.env);
+      yield { type: "system", subtype: "init", session_id: "s" } as unknown as SDKMessage;
+    });
+    const run = () =>
+      runAgent({
+        agent,
+        prompt: "go",
+        cwd: "/repo",
+        runId: "r",
+        phase: "p",
+        emit: () => {},
+        io: {} as HumanIO,
+      });
+    vi.stubEnv("FORCE_PROMPT_CACHING_5M", undefined);
+    vi.stubEnv("ENABLE_CLAUDEAI_MCP_SERVERS", undefined);
+    await run();
+    vi.stubEnv("FORCE_PROMPT_CACHING_5M", "0");
+    await run();
+    vi.unstubAllEnvs();
+    expect(envs[0]).toMatchObject({
+      FORCE_PROMPT_CACHING_5M: "1",
+      ENABLE_CLAUDEAI_MCP_SERVERS: "false",
+    });
+    expect(envs[1]).toMatchObject({ FORCE_PROMPT_CACHING_5M: "0" });
   });
 
   it("denies AskUserQuestion when not interactive and never throws", async () => {

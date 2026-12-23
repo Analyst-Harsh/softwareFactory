@@ -88,6 +88,14 @@ const keepEnv = (env: NodeJS.ProcessEnv) =>
     ].join("|"),
   );
 
+/** Defaults for every agent; the same variable in your shell wins. */
+const AGENT_ENV = {
+  // Agents finish in minutes, and the 1-hour cache costs 60% more to write.
+  FORCE_PROMPT_CACHING_5M: "1",
+  // Agents get their own tools only, not the connectors of your claude.ai account.
+  ENABLE_CLAUDEAI_MCP_SERVERS: "false",
+};
+
 export function scrubEnv(env: NodeJS.ProcessEnv): Record<string, string> {
   const keep = keepEnv(env);
   return Object.fromEntries(
@@ -250,7 +258,7 @@ export const runAgent: RunAgent = async <T = unknown>(
     // .claude/guardrails.json as an extra settings layer: its deny rules merge with the repo's
     // .claude/settings.json and can't be loosened by it
     settings: { permissions: guard.permissions },
-    env: scrubEnv(process.env),
+    env: { ...AGENT_ENV, ...scrubEnv(process.env) },
     // No allowedTools: they would auto-approve and bypass canUseTool. canUseTool allows the agent's tools itself.
     canUseTool,
     resume: o.resume,
