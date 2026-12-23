@@ -69,8 +69,11 @@ files. Do not create tasks for things the engine does itself (running lint/tests
   must be clear to someone who has not read the code. Put precision in the task cards, not there.
 - `tasks`: the task cards as above.
 - `declined`: reviewer findings you deliberately did not apply.
-- A test task's `check` runs the project's linter and type checker on the new tests, ignoring only errors caused by code
-  that does not exist yet. Tests are locked afterwards, so a mistake left in one blocks every later builder.
+- A test task's `check` only lints and format-checks the new tests. Never type-check there: the code does not exist yet.
+  Put the type check of those test files in the task's `typeCheck`, as a plain command that ignores nothing. The factory
+  runs it once all the code is written, and the test builder fixes what it finds.
+- A code task's `check` type-checks its own source files and runs its tests. It does not type-check test files, because a
+  builder cannot edit them.
 - `commands`: always. For an existing repo, what its CI and manifests actually run (check CI config first); for a new
   project, what the scaffold sets up. Leave a key out if the repo has no such step.
 - `branch`: `<type>/<topic>`, e.g. `feat/csv-export`. Follow the project's own convention if it documents one.

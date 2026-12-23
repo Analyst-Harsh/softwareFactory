@@ -111,6 +111,15 @@ Run `factory config` to see what a run will use.
 commands:                      # pin any of these; the planner picks the rest and shows them for approval
   install: pnpm install --frozen-lockfile
   test: pnpm test
+checks:                        # how to check single files, for each part of the repo
+  api:
+    paths: api/
+    lint: uv run --project api ruff check {files}
+    types: uv run --project api mypy {files}
+    test: uv run --project api pytest {files}
+  web:
+    paths: web/
+    lint: web/node_modules/.bin/eslint {files}
 budgetUsd: 30                  # beats the workflow's budget
 maxParallel: 3                 # most tasks built in parallel per wave (default 2)
 lockedPaths: [spec/, "re:Test\\.java$"]    # only if your tests live outside the default layout
@@ -122,6 +131,7 @@ sandbox:
 | Key | Default | Meaning |
 |---|---|---|
 | `commands.{install,build,lint,test}` | chosen by the planner | Commands the engine runs. Pinned keys win over the planner's, one by one |
+| `checks.<part>.{paths,lint,types,test}` | none | Known-good commands for single files; add one part per project in a monorepo. The planner builds task checks from them, and reviewers use them. `{files}` stands for paths from the repo root |
 | `budgetUsd` | the workflow's (`50` feature, `15` bugfix, `25` refactor) | Hard cap for the whole run |
 | `maxParallel` | `2` | The most tasks that build at once in one wave. The phase's `parallel: false` still forces one at a time |
 | `lockedPaths` | `tests/`, `test/`, `__tests__/`, JS/TS `*.test\|spec.*`, Go `*_test.go`, Python `test_*.py` / `*_test.py` | Paths builders may not modify. `dir/` = folder, plain = exact path, `re:` = regex. Agents with `canEditTests: true` (the test-builder) are exempt |
@@ -268,6 +278,10 @@ Unknown agent names fail fast when the workflow loads.
   fixed again in that session.
 - **A wrong check:** the planner writes each task's check without running it, so it can be mistaken. A builder can
   suggest a corrected command; you see both and decide. Retries also stop as soon as one changes nothing.
+- **Plan review rounds:** only blocking findings start another round, but the planner then gets the smaller ones too. A
+  reviewer that passed isn't asked again in later rounds.
+- **Types in tests:** tests are written before the code, so their own check only lints. Once all code is written, the factory
+  type-checks them. Errors go straight to the test builder; if it changes nothing useful, the fixer looks at the code, and then you decide.
 - **A wrong test:** builders can't edit tests, so a mistake in one would block them. If a builder is out of retries,
   or a final command fails, and the failure names a test file, the factory asks whether the test builder may check it. Say yes only if the
   message points at the test itself. The test builder is told never to weaken a test, and its change is listed

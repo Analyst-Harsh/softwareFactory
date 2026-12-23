@@ -165,7 +165,7 @@ Builders get a **goldfish task card** (`taskCard`): only their task, the plan su
 ```
 round 1: planner (Elephant, session kept) → may ask the user once (AskUserQuestion) → plan.vN.md + tasks.json
 loop:    goldfish reviewers in parallel, FRESH query() each, see only docs + plan
-         blocking = P0/P1 findings
+         blocking = P0/P1 findings (P2/P3 go along in the same fix prompt); a reviewer that passed sits out later rounds
          none → pass
          round == maxRounds or the same finding repeats → stop, open findings go to the gate
          else → resume the Elephant session with the findings (it fixes them or declines with a reason) → vN+1
@@ -184,6 +184,7 @@ for each task (safePoint before each):
           offerTestFix asks to let the test builder correct it (once) → then io.confirm (escalate)
    git commitAll "factory(T7): …"; refused by a git hook → same retries with its output, then pause
    state.build.lastTaskCommit = HEAD
+checkTestTypes: each test task's `typeCheck` → test builder → fixer → io.confirm
 final: finalCommands = build → lint → test once each, offerTestFix if a locked test is named, else fixer loop (up to maxRetries)
        reviewers on the full diff → P0/P1 to the owning builder → finalCommands again → next review
 ```

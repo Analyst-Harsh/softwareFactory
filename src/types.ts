@@ -32,6 +32,7 @@ export interface Task {
   interfaces?: string; // signatures/contracts the task must honour
   acceptance: string[];
   check?: string; // a scoped shell command that verifies only this task
+  typeCheck?: string; // test tasks: type-checks their files, run once all the code exists
 }
 
 /** Planner (Elephant) structured output. */

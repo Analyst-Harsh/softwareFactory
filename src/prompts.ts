@@ -1,3 +1,4 @@
+import type { Checks } from "./config.js";
 import { readArtifact } from "./state.js";
 import type { Commands, Finding, PlanOutput, RunState, Task } from "./types.js";
 
@@ -24,6 +25,7 @@ const TASK_SCHEMA = {
     description: str,
     interfaces: str,
     check: str,
+    typeCheck: str,
     acceptance: strArr,
   },
   required: ["id", "title", "agent", "deps", "files", "description", "acceptance"],
@@ -93,7 +95,19 @@ function context(state: RunState, inputs: string[] = []): string {
 const DOC_OUTPUT = `Return structured output: "summary" (5-10 short lines for the approval screen) and "body" (the complete markdown document). Do not write the document to disk yourself.`;
 
 const VERDICT_OUTPUT = `Return structured output: "verdict" ("pass" or "changes") and "findings" [{severity, issue, file?, fix?}].
-Severity: P0 = broken/unsafe, P1 = must fix before shipping, P2 = should fix, P3 = nit. Only P0/P1 block, so be precise: no P0/P1 for style or taste. "file" is one repo-relative path and nothing else; put line numbers in "issue".`;
+Severity: P0 = broken/unsafe, P1 = must fix before shipping, P2 = should fix, P3 = nit. Only P0/P1 block, so be precise: no P0/P1 for style or taste. "file" is one repo-relative path and nothing else; put line numbers in "issue".
+Never predict what a linter, type checker or test will report: such a finding is P0/P1 only if you ran the command, and "issue" must quote the command and its output. If you can't run it, make it P3.`;
+
+/** The project's own check commands, so nobody has to invent one. */
+function checksText(checks: Checks): string {
+  const parts = Object.entries(checks);
+  if (!parts.length) return "";
+  const lines = parts.flatMap(([name, { paths, ...cmds }]) => [
+    `- ${name} (${paths})`,
+    ...Object.entries(cmds).map(([kind, cmd]) => `  - ${kind}: \`${cmd}\``),
+  ]);
+  return `\n\n# Check commands (.factory/config.yaml)\nThese are known to work. Run them from the repo root, replacing {files} with paths from the repo root:\n${lines.join("\n")}`;
+}
 
 const findingLines = (fs: (Finding & { agent?: string })[]) =>
   fs
@@ -182,21 +196,36 @@ const PLAN_FORMAT = `The user reads "body" to decide whether to approve, and may
 const PLAN_QUESTIONS = `Before you write the plan, decide whether you need the user. If a choice would change what they get, and neither the documents nor the code settle it, ask with AskUserQuestion: one batch of at most 3 questions, in plain words, your recommended option first with " (Recommended)" after its label. If they leave it to you, use your recommendation. Do not ask about technical details, or anything already answered. Usually there is nothing to ask.
 `;
 
-const PLAN_OUTPUT = `Return structured output: "summary" (5-10 lines), "body" (full plan markdown), "tasks" (ordered build tasks: id, title, agent, deps, files, description, interfaces?, check?, acceptance[]; the scaffold task first; acceptance tests by the test builder before the code that satisfies them), "declined" (review findings you deliberately did not apply, each with a reason; [] if none) and "commands" (install/build/lint/test: for an existing repo what its CI and manifests actually run, checking CI config first; for a new project what the scaffold will set up; omit a key the project has no step for).
+const PLAN_OUTPUT = `Return structured output: "summary" (5-10 lines), "body" (full plan markdown), "tasks" (ordered build tasks: id, title, agent, deps, files, description, interfaces?, check?, typeCheck?, acceptance[]; the scaffold task first; acceptance tests by the test builder before the code that satisfies them), "declined" (review findings you deliberately did not apply, each with a reason; [] if none) and "commands" (install/build/lint/test: for an existing repo what its CI and manifests actually run, checking CI config first; for a new project what the scaffold will set up; omit a key the project has no step for).
 Also return "branch": a short name that says what this change delivers, as <type>/<topic> in lower case with dashes, e.g. "feat/csv-export" or "fix/login-timeout". Follow the project's documented branch convention if it has one; else the type is feat, fix, refactor, test, docs or chore. Keep it unchanged when you revise the plan.
 ${PLAN_FORMAT}
-Give each task a "check": one cheap shell command scoped to that task's files or package, which the factory runs after the task (e.g. \`pnpm --filter api build\`, \`eslint src/auth/*.ts\`, \`go build ./auth/...\`, \`pytest tests/test_auth.py\`). A test-builder task's check must not depend on code from later tasks: it may compile or collect the tests (e.g. \`tsc --noEmit -p test\`, \`pytest --collect-only tests/test_auth.py\`) but must not require them to pass. Builders cannot correct tests later, so if the project has a linter or type checker, that check must run both on the new test files, switching off only the errors caused by code that does not exist yet (e.g. \`ruff check tests/test_auth.py && mypy --disable-error-code=import-not-found tests/test_auth.py\`), even if the requirement names a weaker check. The "commands" run once at the end of the build; in big repos and monorepos choose ones that stay scoped and affordable (affected packages, not the whole world).`;
+Give each task a "check": one cheap shell command scoped to that task's files or package, which the factory runs after the task (e.g. \`pnpm --filter api build\`, \`eslint src/auth/*.ts\`, \`go build ./auth/...\`, \`pytest tests/test_auth.py\`). A test-builder task's "check" only lints and format-checks its files (e.g. \`ruff check tests/test_auth.py\`), because the code they import does not exist yet. If the project has a type checker, put the type check of those files in its "typeCheck" (e.g. \`mypy tests/test_auth.py\`), with nothing ignored: the factory runs it once all the code is written and sends errors to the test builder. A code task's check type-checks its own source files only, not tests, even if the requirement says otherwise. The "commands" run once at the end of the build; in big repos and monorepos choose ones that stay scoped and affordable (affected packages, not the whole world).`;
 
-export function planPrompt(state: RunState, inputs: string[], pinned: Commands = {}): string {
+export function planPrompt(
+  state: RunState,
+  inputs: string[],
+  pinned: Commands = {},
+  checks: Checks = {},
+): string {
   const cmds = Object.entries(pinned).filter(([, v]) => v);
   const pin = cmds.length
     ? `\n\n# Pinned commands (.factory/config.yaml)\nThese are fixed and are how this project runs its tools here:\n${cmds.map(([k, v]) => `- ${k}: \`${v}\``).join("\n")}\nWrite every task's "check" the same way (same runner and prefix, e.g. \`corepack pnpm …\` if the commands use it).`
     : "";
-  return `${context(state, inputs)}\n\n# Your job\nWrite the implementation plan and split it into small tasks a fresh builder can do from its task card alone.\n${PLAN_QUESTIONS}${PLAN_OUTPUT}${pin}`;
+  const known = checksText(checks);
+  const use = known
+    ? `${known}\nBuild every "check" and "typeCheck" from these, joined with &&. Add no options. Use each part's commands only for its own files. If a task needs a check that is not listed, choose one yourself.`
+    : "";
+  return `${context(state, inputs)}\n\n# Your job\nWrite the implementation plan and split it into small tasks a fresh builder can do from its task card alone.\n${PLAN_QUESTIONS}${PLAN_OUTPUT}${pin}${use}`;
 }
 
-export function planFixPrompt(findings: (Finding & { agent?: string })[]): string {
-  return `Independent reviewers raised these blocking findings:\n${findingLines(findings)}\n\nFix each one in the plan, or decline it with a reason in "declined". Produce the full revised plan.\n${PLAN_OUTPUT}`;
+export function planFixPrompt(
+  findings: (Finding & { agent?: string })[],
+  minor: (Finding & { agent?: string })[] = [],
+): string {
+  const also = minor.length
+    ? `\n\nThey also noted these smaller points:\n${findingLines(minor)}`
+    : "";
+  return `Independent reviewers raised these blocking findings:\n${findingLines(findings)}${also}\n\nFix each one in the plan and its task cards, or decline it with a reason in "declined". Produce the full revised plan.\n${PLAN_OUTPUT}`;
 }
 
 export function planNotesPrompt(notes: string): string {
@@ -256,12 +285,24 @@ export function testFixPrompt(files: string[], failure: string): string {
   return `A builder cannot pass its check, and it may not edit tests. Decide whether the test itself is wrong:\n\n${failure}\n\nYou may change only: ${files.join(", ")}.\n- Fix a test only for its own mistake, e.g. a type or lint error, a wrong import or path, or an expectation that contradicts the requirement.\n- Do not weaken, skip or delete a test, and do not silence a rule, to get a pass.\n- If the code is wrong and the test is right, change nothing and say so in your final text.`;
 }
 
+export function typeFixPrompt(files: string[], cmd: string, output: string): string {
+  return `The code is written, and type-checking your tests against it (\`${cmd}\`) fails:\n\n${output}\n\nFix the type errors that are the tests' own mistake, in: ${files.join(", ")}. Rerun only that command to verify.\n- Do not weaken, skip or delete a test. A suppression is only for a test that breaks a type on purpose, with the reason on the same line.\n- If a test is right and the code does not match its card's interfaces, leave that test alone and say so in your final text.`;
+}
+
 export function commandFixPrompt(name: string, cmd: string, output: string): string {
   return `\`${name}\` (\`${cmd}\`) fails on this branch:\n\n${output}\n\nFix the code so it passes, and rerun only that command to verify. ${NO_SILENCING} Do not modify locked test paths; if a test seems wrong, say so in your final text instead of editing it.`;
 }
 
-export function codeReviewPrompt(state: RunState, diff: string): string {
-  return `${context(state, ["plan.md"])}\n\n# Diff under review\n\`\`\`diff\n${diff}\n\`\`\`\n\n# Your job\nReview this change for correctness and the concerns of your role.\n${VERDICT_OUTPUT}`;
+export function codeReviewPrompt(
+  state: RunState,
+  diff: string,
+  checks: Checks = {},
+  passed: string[] = [],
+): string {
+  const done = passed.length
+    ? `\n\n# Commands that already passed on exactly this code\n${passed.join("\n")}\nDo not rerun them in full. Spend your time on what tools cannot find.`
+    : "";
+  return `${context(state, ["plan.md"])}\n\n# Diff under review\n\`\`\`diff\n${diff}\n\`\`\`${checksText(checks)}${done}\n\n# Your job\nReview this change for correctness and the concerns of your role.\n${VERDICT_OUTPUT}`;
 }
 
 export function reviewFixPrompt(findings: (Finding & { agent?: string })[]): string {

@@ -297,6 +297,51 @@ describe("engine", () => {
     expect(gates[0].details?.some((l) => l.startsWith("Open findings"))).toBe(false);
   });
 
+  it("EGM: a reviewer that passed is not run again, and the planner also gets the smaller findings", async () => {
+    const minor = { severity: "P2" as const, issue: "MINOR-SEED" };
+    const major = { severity: "P1" as const, issue: "MAJOR" };
+    const fake = fakeAgent({
+      "reviewer-a": (_o, n) => ({
+        output:
+          n === 1 ? { verdict: "changes", findings: [major] } : { verdict: "pass", findings: [] },
+      }),
+      "reviewer-b": () => ({ output: { verdict: "pass", findings: [minor] } }),
+    });
+    const { io, gates } = fakeIO();
+    await startRun(
+      { cwd: makeRepo(), requirement: "x", workflow: "feature" },
+      { runAgent: fake.runAgent, io },
+    );
+    expect(fake.of("reviewer-a")).toHaveLength(2);
+    expect(fake.of("reviewer-b")).toHaveLength(1);
+    expect(fake.of("planner")[1].prompt).toMatch(/MAJOR[\s\S]*MINOR-SEED/);
+    const details = gates.at(-1)?.details?.join("\n");
+    expect(details).toContain("reviewer-a: pass");
+    expect(details).toContain("reviewer-b: pass");
+  });
+
+  it("the project's checks reach the planner and reviewers, who also hear what passed", async () => {
+    const repo = makeRepo();
+    write(
+      repo,
+      ".factory/config.yaml",
+      'commands: { build: "true", test: "true" }\nchecks:\n  api: { paths: api/, types: "TYPES-API {files}" }\n  web: { paths: web/, lint: "LINT-WEB {files}" }\n',
+    );
+    sh(repo, "commit", "-qam", "config");
+    const fake = fakeAgent();
+    await startRun(
+      { cwd: repo, requirement: "x", workflow: "feature" },
+      { runAgent: fake.runAgent, io: fakeIO().io },
+    );
+    for (const name of ["planner", "code-reviewer"]) {
+      const { prompt } = fake.of(name)[0];
+      expect(prompt).toContain("api (api/)");
+      expect(prompt).toContain("TYPES-API {files}");
+      expect(prompt).toContain("LINT-WEB {files}");
+    }
+    expect(fake.of("code-reviewer")[0].prompt).toMatch(/already passed[^\n]*\n- build: `true`/);
+  });
+
   it("EGM: a repeated finding stops early and shows open findings at the gate", async () => {
     const repo = makeRepo();
     const fake = fakeAgent({ "reviewer-a": () => ({ output: finding("Missing   AUTH") }) });
@@ -1198,6 +1243,66 @@ describe("engine: per-task checks and final commands", () => {
       expect(asked).toHaveLength(2); // the offer, then keep or pause
       expect(fake.of("test-builder")).toHaveLength(confirm ? 2 : 1);
     }
+  });
+
+  describe("typeCheck of a test task", () => {
+    const typed = (typeCheck: string, agents: Record<string, Handler> = {}) =>
+      fakeAgent({
+        planner: plannerOf(TASKS.map((t) => (t.id === "t1" ? { ...t, typeCheck } : t))),
+        ...agents,
+      });
+    const run = async (fake: ReturnType<typeof fakeAgent>, confirm = true) => {
+      const repo = makeRepo();
+      const asked: string[] = [];
+      const { io } = fakeIO();
+      io.confirm = async (m) => asked.push(m) > 0 && confirm;
+      const s = await startRun(
+        { cwd: repo, requirement: "x", workflow: "build" },
+        { runAgent: fake.runAgent, io },
+      );
+      return { s, repo, asked };
+    };
+    const NO_WRONG = "! grep -q WRONG test/app.test.js || { echo TYPE-$((1+1)); exit 1; }";
+
+    it("runs once the code exists, and the test builder fixes its test without a question", async () => {
+      const fake = typed(`test -f src/app.js && ${NO_WRONG}`, {
+        "test-builder": (o) =>
+          write(
+            o.cwd,
+            "test/app.test.js",
+            o.prompt.includes("TYPE-2") ? "// ok\n" : "// WRONG\n",
+          ) as undefined,
+      });
+      const { s, repo, asked } = await run(fake);
+      expect(s.status).toBe("done");
+      expect(asked).toEqual([]);
+      expect(fake.of("test-builder")).toHaveLength(2);
+      expect(fake.of("test-builder")[1].prompt).toContain("test/app.test.js");
+      expect(fake.of("backend-builder")).toHaveLength(2); // t2 and t3 only: no fixer
+      expect(sh(repo, "show", `${s.branch}:test/app.test.js`)).toBe("// ok");
+    });
+
+    it("goes to the fixer if the test builder changes nothing, then to the user", async () => {
+      for (const fixable of [true, false]) {
+        const fake = typed("test -f src/typed.js || { echo TYPE-$((1+1)); exit 1; }", {
+          "backend-builder": (o) => {
+            if (!o.prompt.includes("TYPE-2"))
+              return write(o.cwd, `src/${taskIdOf(o)}.js`, "1\n") as undefined;
+            if (fixable) write(o.cwd, "src/typed.js", "1\n");
+          },
+        });
+        const { s, asked } = await run(fake, false);
+        expect(s.status).toBe(fixable ? "done" : "paused");
+        expect(asked).toHaveLength(fixable ? 0 : 1);
+      }
+    });
+
+    it("is dropped if the guardrails block it", async () => {
+      const { s } = await run(typed("terraform apply"));
+      expect(s.status).toBe("done");
+      const tasks = JSON.parse(readArtifact(s, "tasks.json") ?? "[]") as Task[];
+      expect(tasks.every((t) => !t.typeCheck)).toBe(true);
+    });
   });
 
   it("a final command blocked by a wrong locked test gets the same offer", async () => {

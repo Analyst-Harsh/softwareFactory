@@ -88,6 +88,15 @@ const CommandsSchema = z.object({
   test: z.string().optional(),
 });
 
+/** Commands for one part of the repo. "{files}" is replaced with paths from the repo root. */
+const ChecksSchema = z.strictObject({
+  paths: z.string(), // the part's folder, e.g. "web/"
+  lint: z.string().optional(),
+  types: z.string().optional(),
+  test: z.string().optional(),
+});
+export type Checks = Record<string, z.infer<typeof ChecksSchema>>;
+
 export const WorkflowSchema = z.object({
   name: z.string().optional(),
   description: z.string().optional(),
@@ -100,6 +109,7 @@ export const SettingsSchema = z.object({
   budgetUsd: z.number().positive().optional(), // beats the workflow's budget
   maxParallel: z.number().int().positive().default(2), // the most tasks that build in parallel at once
   commands: CommandsSchema.default({}), // pinned commands; the planner fills in the rest
+  checks: z.record(z.string(), ChecksSchema).default({}), // how to check single files, per part of the repo
   // Paths builders may not modify (test locking). Dirs end with "/", or a regex source in "re:...".
   lockedPaths: z.array(z.string()).default(DEFAULT_LOCKED_PATHS),
   // Sandbox switch and network list; the default list comes from .claude/guardrails.json.

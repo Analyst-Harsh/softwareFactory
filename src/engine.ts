@@ -248,6 +248,7 @@ async function review(ctx: Ctx, phase: string, reviewers: string[], prompt: stri
     reviewers.map((name) => call<Verdict>(ctx, phase, name, { prompt, schema: P.VERDICT_SCHEMA })),
   );
   const statuses: string[] = [];
+  const passed: boolean[] = []; // per reviewer; a crashed one has not passed
   const blocking: Blocking[] = [];
   const all: Blocking[] = [];
   results.forEach((r, i) => {
@@ -255,6 +256,7 @@ async function review(ctx: Ctx, phase: string, reviewers: string[], prompt: stri
     const v = r.output;
     if (!r.ok || !v) {
       // ponytail: a crashed reviewer doesn't block; it shows at the gate instead
+      passed.push(false);
       statuses.push(`${agent}: error (${r.error ?? "no verdict"})`);
       emit(ctx, {
         type: "review",
@@ -265,8 +267,10 @@ async function review(ctx: Ctx, phase: string, reviewers: string[], prompt: stri
       return;
     }
     const b = v.findings.filter((f) => f.severity === "P0" || f.severity === "P1");
-    blocking.push(...b.map((f) => ({ ...f, agent })));
-    all.push(...v.findings.map((f) => ({ ...f, agent })));
+    passed.push(!b.length);
+    const mine = v.findings.map((f) => ({ ...f, agent }));
+    all.push(...mine);
+    blocking.push(...mine.filter((f) => f.severity === "P0" || f.severity === "P1"));
     const minor = v.findings.length - b.length;
     statuses.push(
       `${agent}: ${b.length ? `fail (${b.length} blocking)` : "pass"}${minor ? ` · ${minor} minor noted` : ""}`,
@@ -278,7 +282,7 @@ async function review(ctx: Ctx, phase: string, reviewers: string[], prompt: stri
       data: { agent, verdict: v.verdict, findings: v.findings },
     });
   });
-  return { statuses, blocking, all };
+  return { statuses, passed, blocking, all };
 }
 
 const findingLine = (f: Blocking) =>
@@ -572,12 +576,12 @@ const blockedList = () => blockedCommands(loadGuardrails().permissions.deny);
 function planChecks(ctx: Ctx, tasks: Task[]): Task[] {
   const blocked = blockedList();
   for (const t of tasks) {
-    if (!t.check) continue;
-    const cmd = t.check;
-    const hit = blockedCommand(cmd, blocked);
-    if (hit) {
-      delete t.check;
-      log(ctx, "plan", `dropped check for task ${t.id}: \`${cmd}\` (\`${hit}\` is blocked)`);
+    for (const key of ["check", "typeCheck"] as const) {
+      const cmd = t[key];
+      const hit = cmd && blockedCommand(cmd, blocked);
+      if (!hit) continue;
+      delete t[key];
+      log(ctx, "plan", `dropped ${key} for task ${t.id}: \`${cmd}\` (\`${hit}\` is blocked)`);
     }
   }
   return tasks;
@@ -608,18 +612,23 @@ async function egmPhase(ctx: Ctx, phase: EgmPhaseT, revise?: string): Promise<vo
     ? await elephant(
         ctx,
         phase,
-        resume ? revise : `${P.planPrompt(ctx.state, phase.inputs, ctx.wf.commands)}\n\n${revise}`,
+        resume
+          ? revise
+          : `${P.planPrompt(ctx.state, phase.inputs, ctx.wf.commands, ctx.wf.checks)}\n\n${revise}`,
         resume,
         true,
       )
     : await elephant(
         ctx,
         phase,
-        P.planPrompt(ctx.state, phase.inputs, ctx.wf.commands),
+        P.planPrompt(ctx.state, phase.inputs, ctx.wf.commands, ctx.wf.checks),
         undefined,
         true,
       );
   const seen = new Set<string>();
+  // One that passed is not asked again in later rounds: the code review sees the result anyway.
+  let reviewers = phase.goldfish;
+  const latest = new Map<string, string>();
   for (let round = 1; ; round++) {
     if (round > 1)
       emit(ctx, {
@@ -627,14 +636,18 @@ async function egmPhase(ctx: Ctx, phase: EgmPhaseT, revise?: string): Promise<vo
         phase: phase.id,
         data: { type: "egm", round, maxRounds: phase.maxRounds },
       });
-    const { statuses, blocking } = await review(
+    const { statuses, passed, blocking, all } = await review(
       ctx,
       phase.id,
-      phase.goldfish,
+      reviewers,
       P.planReviewPrompt(ctx.state, phase.inputs, plan),
     );
+    reviewers.forEach((r, i) => {
+      latest.set(r, statuses[i]);
+    });
+    reviewers = reviewers.filter((_, i) => !passed[i]);
     const details = [
-      ...statuses,
+      ...latest.values(),
       `Tasks: ${plan.tasks.length} · declined findings: ${plan.declined.length}`,
       `Branch: ${ctx.state.plannedBranch ?? ctx.state.branch}`,
       `Commands: ${
@@ -643,7 +656,10 @@ async function egmPhase(ctx: Ctx, phase: EgmPhaseT, revise?: string): Promise<vo
           .join(" · ") || "(none)"
       }`,
       "Checks:",
-      ...plan.tasks.map((t) => `  ${t.id}: ${t.check ?? "(no check)"}`),
+      ...plan.tasks.flatMap((t) => [
+        `  ${t.id}: ${t.check ?? "(no check)"}`,
+        ...(t.typeCheck ? [`  ${t.id}, once the code is done: ${t.typeCheck}`] : []),
+      ]),
     ];
     const repeated = blocking.some((f) => seen.has(normIssue(f.issue)));
     for (const f of blocking) seen.add(normIssue(f.issue));
@@ -660,7 +676,15 @@ async function egmPhase(ctx: Ctx, phase: EgmPhaseT, revise?: string): Promise<vo
     save(ctx);
     if (stop) return;
     safePoint(ctx);
-    plan = await elephant(ctx, phase, P.planFixPrompt(blocking), ctx.state.sessions[key]);
+    plan = await elephant(
+      ctx,
+      phase,
+      P.planFixPrompt(
+        blocking,
+        all.filter((f) => !blocking.includes(f)),
+      ),
+      ctx.state.sessions[key],
+    );
   }
 }
 
@@ -1049,9 +1073,46 @@ async function fix(
   return res.text; // what the agent said it did
 }
 
-/** Run build → lint → test once each; a failing one goes to the fixer, then reruns only that command. */
-async function finalCommands(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
+/**
+ * Tests are written before the code, so their types can only be checked now. The test builder fixes its own
+ * tests without a question; if it says they are right, the fixer looks at the code; then the user decides.
+ */
+async function checkTestTypes(ctx: Ctx, phase: ImplementPhaseT, tasks: Task[]): Promise<void> {
   const wt = ctx.state.worktree;
+  for (const t of tasks) {
+    const cmd = t.typeCheck;
+    if (!cmd) continue;
+    if (ctx.needsInstall?.has(wt)) await install(ctx, wt, phase.id);
+    let r = await runCmd(cmd, wt);
+    for (const agent of [phase.testBuilder, phase.fixer]) {
+      if (r.code === 0) break;
+      const out = truncateTail(r.out);
+      logProblem(
+        ctx,
+        phase.id,
+        `types of ${t.id}'s tests fail (\`${cmd}\`), sent to ${agent}:\n${out}`,
+      );
+      safePoint(ctx);
+      const prompt =
+        agent === phase.testBuilder
+          ? P.typeFixPrompt(t.files, cmd, out)
+          : P.commandFixPrompt("type check", cmd, out);
+      await fix(ctx, phase, agent, prompt, `factory: fix types for ${t.id} (${agent})`);
+      r = await runCmd(cmd, wt);
+    }
+    if (r.code === 0) {
+      log(ctx, phase.id, `types of ${t.id}'s tests pass`);
+      continue;
+    }
+    const msg = `The types of ${t.id}'s tests still fail (\`${cmd}\`):\n${truncateTail(r.out, 1200)}\nContinue anyway?`;
+    if (!(await confirm(ctx, phase.id, msg))) throw new Paused(`types of ${t.id}'s tests fail`);
+  }
+}
+
+/** Run build → lint → test once each; a failing one goes to the fixer, then reruns only that command. */
+async function finalCommands(ctx: Ctx, phase: ImplementPhaseT): Promise<string[]> {
+  const wt = ctx.state.worktree;
+  const passed: string[] = [];
   // e.g. a new project whose tasks had no checks: deps were never installed
   if (ctx.needsInstall?.has(wt)) await install(ctx, wt, phase.id);
   const b = ctx.state.build;
@@ -1089,8 +1150,12 @@ async function finalCommands(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
       }
       r = await runCmd(cmd, wt);
     }
-    if (r.code === 0) log(ctx, phase.id, `final ${name} pass`);
+    if (r.code === 0) {
+      log(ctx, phase.id, `final ${name} pass`);
+      passed.push(`- ${name}: \`${cmd}\``);
+    }
   }
+  return passed;
 }
 
 async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
@@ -1145,7 +1210,8 @@ async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
     save(ctx);
   }
 
-  await finalCommands(ctx, phase);
+  await checkTestTypes(ctx, phase, tasks);
+  let passed = await finalCommands(ctx, phase);
 
   if (!phase.reviewers.length) return;
   for (let round = 0; ; round++) {
@@ -1153,7 +1219,7 @@ async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
     let d = git.diff(wt, state.baseRef);
     if (d.length > 150_000)
       d = `${d.slice(0, 150_000)}\n…[diff truncated at 150k chars; inspect the worktree for the rest]`;
-    const prompt = P.codeReviewPrompt(state, d);
+    const prompt = P.codeReviewPrompt(state, d, ctx.wf.checks, passed);
     const { blocking, all } = await review(ctx, phase.id, phase.reviewers, prompt);
     // Each review covers the whole change, so the last one says what is still open.
     state.openFindings = all.map(findingLine);
@@ -1191,6 +1257,6 @@ async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
       if (await confirm(ctx, phase.id, msg)) return;
       throw new Paused("blocking review findings");
     }
-    await finalCommands(ctx, phase); // a fix can break what passed before
+    passed = await finalCommands(ctx, phase); // a fix can break what passed before
   }
 }

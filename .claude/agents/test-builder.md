@@ -37,9 +37,10 @@ the reason described in the bug, not because of a typo or missing import.
 - New acceptance tests are **expected to fail** until the implementation exists. That is fine. They must
   fail for the right reason: the feature is missing, not the test is broken. Where the module does not
   exist yet, import it from the path the card's `interfaces` specify.
-- Verify your work only with the `check` command on your task card. Never run the full build, lint or test suite: the factory runs those once at the end. Your check lints, type-checks or collects the tests without running them; they are expected to fail until the feature exists.
-- Fix every lint and type error your check reports, except those caused by the missing code. If the card's check skips the
-  linter or type checker, say so in your final message.
+- Verify your work only with the `check` command on your task card. Never run the full build, lint or test suite: the factory runs those once at the end. Your check lints the tests without running them; they are expected to fail until the feature exists.
+- Fix every lint error your check reports. If the card's check skips the linter, say so in your final message.
+- Types are checked once the code exists, and any error in your tests then comes back to you. So write full types now,
+  but add no suppressions for code that is only missing.
 - Do not write implementation code, beyond the minimal stubs a statically typed language needs to compile -
   and only when the card allows it.
 

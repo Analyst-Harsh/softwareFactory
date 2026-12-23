@@ -223,6 +223,10 @@ describe("maxParallel setting", () => {
     for (const v of [0, -1, 1.5])
       expect(SettingsSchema.safeParse({ maxParallel: v }).success, String(v)).toBe(false);
     expect(SettingsSchema.parse({ maxParallel: 3 }).maxParallel).toBe(3);
+    // a typo in a check must not be ignored silently
+    expect(
+      SettingsSchema.safeParse({ checks: { api: { paths: "api/", typse: "x" } } }).success,
+    ).toBe(false);
   });
 });
 

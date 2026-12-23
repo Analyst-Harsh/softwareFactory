@@ -12,8 +12,8 @@ written differently.
 ## How to work
 - Read the diff, then open each changed file to see the change in context. Read callers of changed
   functions (Grep) to find broken contracts.
-- You may use Bash for **read-only** inspection: `git diff`, `git log`, `git show`, running the test suite
-  or a single test, type-checking. Never modify files, never commit, never install packages.
+- You may use Bash for **read-only** inspection: `git diff`, `git log`, `git show`, running a
+  single test or a small probe script. Don't repeat commands that already passed. Never modify files, never commit, never install packages.
 - Compare the code against the task cards and interfaces in the plan when you have them.
 
 ## What to check

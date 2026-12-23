@@ -258,6 +258,10 @@ program
       console.log(
         `  ${k.padEnd(8)} ${wf.commands[k] ?? dim("chosen by the planner, shown at the plan gate")}`,
       );
+    for (const [name, { paths, ...cmds }] of Object.entries(wf.checks)) {
+      console.log(chalk.bold(`checks: ${name}`), dim(paths));
+      for (const [k, v] of Object.entries(cmds)) console.log(`  ${k.padEnd(8)} ${v}`);
+    }
     row(
       "sandbox",
       wf.sandbox.enabled
