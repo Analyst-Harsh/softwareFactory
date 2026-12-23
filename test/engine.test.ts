@@ -21,6 +21,7 @@ import type {
   GateDecision,
   GateRequest,
   HumanIO,
+  PlanEdit,
   PlanOutput,
   Problem,
   ProblemAction,
@@ -2431,5 +2432,163 @@ describe("problems: the user decides", () => {
       .filter((c) => c.prompt.includes("fails on this branch"));
     expect(fixes).toHaveLength(2);
     expect(fake.of("test-builder")).toHaveLength(1);
+  });
+});
+
+describe("smaller revisions and reviews", () => {
+  const minor = { verdict: "pass", findings: [{ severity: "P2", issue: "MINOR" }] };
+  const nothing = { summary: "", body: "", tasks: [], declined: [], commands: {}, branch: "" };
+  const change = (...edits: PlanEdit[]) => ({ output: { ...nothing, edits } });
+  const draft = { output: { summary: "s", body: "DRAFT", tasks: TASKS, declined: [] } };
+  const good: PlanEdit = { field: "body", old: "DRAFT", new: "FINAL" };
+  const bad: PlanEdit = { field: "body", old: "NOT THERE", new: "x" };
+  const planOnly = async (fake: ReturnType<typeof fakeAgent>, answers: ProblemAction[] = []) => {
+    const user = scripted(answers);
+    const deps = { runAgent: fake.runAgent, io: user.io };
+    const s = await startRun({ cwd: makeRepo(), requirement: "x", workflow: "plan" }, deps);
+    return { s, ...user };
+  };
+
+  it("a settling revision holds only edits; plan.md and tasks.json get them", async () => {
+    const title: PlanEdit = {
+      task: "t2",
+      field: "title",
+      old: TASKS[1].title,
+      new: "BETTER TITLE",
+    };
+    const fake = fakeAgent({
+      planner: (_o, n) => (n === 1 ? draft : change(good, title)),
+      "reviewer-a": () => ({ output: minor }),
+    });
+    const { s } = await planOnly(fake);
+    expect(s.status).toBe("done");
+    expect(fake.of("planner")).toHaveLength(2); // the blank body is not sent back for its format
+    expect(fake.of("planner")[1].schema).toBe(fake.of("planner")[0].schema); // keeps the prompt cache
+    expect(readArtifact(s, "plan.md")).toContain("FINAL");
+    const tasks = JSON.parse(readArtifact(s, "tasks.json") ?? "[]") as Task[];
+    expect(tasks.map((t) => t.id)).toEqual(TASKS.map((t) => t.id));
+    expect(tasks[1].title).toBe("BETTER TITLE");
+  });
+
+  it("an edit that does not fit is sent back once in the same session, then the user decides", async () => {
+    const once = fakeAgent({
+      planner: (_o, n) => (n === 1 ? draft : change(n === 2 ? bad : good)),
+      "reviewer-a": () => ({ output: minor }),
+    });
+    const a = await planOnly(once);
+    expect(a.s.status).toBe("done");
+    expect(a.shown).toHaveLength(0);
+    expect(once.of("planner")[2].prompt).toContain("NOT THERE");
+    expect(once.of("planner")[2].resume).toBe("sess-planner-2");
+
+    const often = fakeAgent({
+      planner: (_o, n) => (n === 1 ? draft : change(n < 4 ? bad : good)),
+      "reviewer-a": () => ({ output: minor }),
+    });
+    const b = await planOnly(often, ["retry"]);
+    expect(b.s.status).toBe("done");
+    expect(b.shown.map((p) => p.what)).toEqual(["planner's changes do not fit the plan"]);
+    expect(readArtifact(b.s, "plan.md")).toContain("FINAL");
+  });
+
+  it("a planner that crashes after a bad edit asks the user, and a new session gets plan and tasks", async () => {
+    const fake = fakeAgent({
+      planner: (_o, n) =>
+        n === 1
+          ? draft
+          : n === 2
+            ? change(bad)
+            : n < 5
+              ? { ok: false, error: "boom", sessionId: undefined }
+              : change(good),
+      "reviewer-a": () => ({ output: minor }),
+    });
+    const { s, shown } = await planOnly(fake, ["retry", "retry"]);
+    expect(s.status).toBe("done");
+    expect(shown).toHaveLength(2);
+    const last = fake.of("planner")[4];
+    expect(last.resume).toBeUndefined();
+    expect(last.prompt).toContain("DRAFT");
+    expect(last.prompt).toContain('"id": "t2"');
+    expect(last.prompt).toContain("NOT THERE");
+  });
+
+  /** A build whose code reviewer blocks once; all three built-in reviewers run. */
+  const reviewed = async (o: { big?: boolean; crash?: boolean } = {}) => {
+    const repo = makeRepo();
+    write(
+      repo,
+      ".factory/workflows/three.yaml",
+      "phases:\n  - { id: plan, type: egm, elephant: planner, goldfish: [reviewer-a] }\n  - { id: build, type: implement, builders: [test-builder, backend-builder], reviewers: [code-reviewer, quality-reviewer, security-reviewer] }\n",
+    );
+    sh(repo, "add", "-A");
+    sh(repo, "commit", "-q", "-m", "wf");
+    const say = (severity: "P1" | "P2", issue: string) => ({
+      output: { verdict: "pass", findings: [{ severity, issue, file: "src/app.js" }] },
+    });
+    const fake = fakeAgent({
+      "test-builder": (c) => void write(c.cwd, "test/app.test.js", "TEST-TEXT\n"),
+      "backend-builder": (c) => {
+        if (c.prompt.includes("blocking findings"))
+          return void write(c.cwd, "src/app.js", "FIXED\n");
+        write(c.cwd, "src/app.js", "FIRST\n");
+        write(c.cwd, "src/util.js", o.big ? `UTIL\n${"x\n".repeat(80_000)}` : "UTIL\n");
+        write(c.cwd, "uv.lock", "LOCK-TEXT\n");
+      },
+      "code-reviewer": (_c, n) => (n === 1 ? say("P1", "BLOCKER") : say("P2", "SMALL")),
+      "quality-reviewer": (_c, n) => say("P2", `QUALITY-${n}`),
+      "security-reviewer": (_c, n) =>
+        o.crash && n === 1 ? { ok: false, error: "boom" } : say("P2", `SECURITY-${n}`),
+    });
+    const user = scripted(o.crash ? ["accept"] : []);
+    const deps = { runAgent: fake.runAgent, io: user.io };
+    const s = await startRun({ cwd: repo, requirement: "x", workflow: "three" }, deps);
+    expect(s.status).toBe("done");
+    const p = (name: string) => fake.of(name).map((c) => c.prompt);
+    return {
+      s,
+      code: p("code-reviewer"),
+      quality: p("quality-reviewer"),
+      security: p("security-reviewer"),
+    };
+  };
+
+  it("each reviewer sees what its role needs, and later rounds only what is new", async () => {
+    const { s, code, quality, security } = await reviewed();
+    for (const p of [...code, quality[0]]) {
+      expect(p).toMatch(/^\+TEST-TEXT/m);
+      expect(p).toMatch(/^\+UTIL/m);
+    }
+    expect(security[0]).toMatch(/^\+UTIL/m);
+    expect(security[0]).not.toContain("TEST-TEXT");
+    expect(security[0]).toContain("- test/app.test.js");
+    for (const p of [...code, quality[0], security[0]]) {
+      expect(p).not.toContain("LOCK-TEXT");
+      expect(p).toContain("- uv.lock");
+    }
+    expect(code[1]).not.toContain("later round");
+    for (const [p, mine] of [
+      [quality[1], "QUALITY-1"],
+      [security[1], "SECURITY-1"],
+    ]) {
+      expect(p).toMatch(/^\+FIXED/m);
+      expect(p).not.toMatch(/^\+(UTIL|TEST-TEXT)/m);
+      expect(p).toContain("- src/util.js"); // still named
+      expect(p).toContain(mine);
+      expect(p).not.toContain("BLOCKER"); // another role's finding
+    }
+    const open = (s.openFindings ?? []).join("\n");
+    expect(open).toMatch(/SMALL[\s\S]*QUALITY-2[\s\S]*SECURITY-2/);
+    expect(open).not.toMatch(/QUALITY-1|SECURITY-1|BLOCKER/);
+  });
+
+  it("a reviewer that crashed, or saw a cut-off diff, gets the whole change next time", async () => {
+    const crash = await reviewed({ crash: true });
+    expect(crash.security[1]).toMatch(/^\+UTIL/m);
+    expect(crash.security[1]).not.toContain("later round");
+    const big = await reviewed({ big: true });
+    expect(big.quality[0]).toContain("truncated");
+    expect(big.quality[0]).toContain("- uv.lock"); // the list is never cut off
+    expect(big.quality[1]).not.toContain("later round");
   });
 });

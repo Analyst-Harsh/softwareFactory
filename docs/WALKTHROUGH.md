@@ -54,6 +54,7 @@ src/
   cli.ts        commander entry: run | resume | status | config | gui; preflight check
   engine.ts     ★ the orchestrator: phases, EGM loop, build loop, resume
   agent.ts      ★ runAgent(): the only place that calls the SDK             (runAgent)
+  revision.ts   puts the planner's changes on a plan
   problem.ts    a failure as readable text: useful lines, wording, layout
   prompts.ts    JSON schemas + prompt builders for every agent role
   config.ts     zod schemas: workflow YAML, .factory/config.yaml settings, agent frontmatter; built-in lookup (PKG)
@@ -172,6 +173,7 @@ loop:    goldfish reviewers in parallel, FRESH query() each, see only docs + pla
          settles them in one last revision: fix, ask the user, or decline with a reason shown at the gate
          else → resume the Elephant session with the findings (it fixes them or declines with a reason) → vN+1
 ```
+A revision holds only what changed (`PlanRevision`): `revisePlan` puts it on the plan, all or nothing. If it doesn't fit, `applyRevision` asks the planner again, then the user. Drafts, your notes and your own edits still give a full plan.
 Declined findings are passed to the next reviewers so they don't keep raising the same point. After an edit-and-approve at the plan gate, the Elephant is resumed with the edited plan and regenerates plan + tasks, then the loop reruns.
 
 ### 5.4 The build loop (`implementPhase`, `runTask`)
@@ -187,7 +189,7 @@ for each task (safePoint before each):
    state.build.lastTaskCommit = HEAD
 checkTestTypes: each test task's `typeCheck` → test builder → fixer → askProblem
 final: finalCommands = build → lint → test once each, askProblem before the first fix if a locked test is named, else the builder that owns the named file (builderFor), else the fixer (up to maxRetries), then askProblem
-       reviewers on the full diff → P0/P1 to the owning builder → finalCommands again → next review
+       reviewers, each on its own `reviewView` of the diff → P0/P1 to the owning builder → finalCommands again → next review
 ```
 - Each task's `check` is chosen by the planner (scoped, cheap), shown at the plan gate as `Checks:` (`(no check)` if
   none). `planChecks` drops checks the guardrails block: the task stays and a log line is written.

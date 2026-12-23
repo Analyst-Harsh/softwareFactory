@@ -53,6 +53,17 @@ export const PLAN_SCHEMA = {
       additionalProperties: false,
     },
     branch: str,
+    // For revisions only. Here from the first call, because a changed schema throws away the prompt cache.
+    edits: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: { task: str, field: str, old: str, new: str },
+        required: ["field", "old", "new"],
+        additionalProperties: false,
+      },
+    },
+    removeTasks: strArr,
   },
   required: ["summary", "body", "tasks", "declined", "commands", "branch"],
   additionalProperties: false,
@@ -200,7 +211,7 @@ const PLAN_QUESTIONS = `Before you write the plan, decide whether you need the u
 const ASK_IF_USERS_CHOICE =
   "If settling one is really the user's choice, because it changes what they get, ask with AskUserQuestion: one batch of at most 3 questions, in plain words, recommended option first. Otherwise decide yourself.";
 
-const PLAN_OUTPUT = `Return structured output: "summary" (5-10 lines), "body" (full plan markdown), "tasks" (ordered build tasks: id, title, agent, deps, files, description, interfaces?, check?, typeCheck?, acceptance[]; the scaffold task first; acceptance tests by the test builder before the code that satisfies them), "declined" (review findings you deliberately did not apply, each with a reason; [] if none) and "commands" (install/build/lint/test: for an existing repo what its CI and manifests actually run, checking CI config first; for a new project what the scaffold will set up; omit a key the project has no step for).
+const PLAN_OUTPUT = `Return structured output: "summary" (5-10 lines), "body" (full plan markdown), "tasks" (ordered build tasks: id, title, agent, deps, files, description, interfaces?, check?, typeCheck?, acceptance[]; the scaffold task first; acceptance tests by the test builder before the code that satisfies them), "declined" (review findings you deliberately did not apply, each with a reason; [] if none) and "commands" (install/build/lint/test: for an existing repo what its CI and manifests actually run, checking CI config first; for a new project what the scaffold will set up; omit a key the project has no step for). Leave out "edits" and "removeTasks"; they are for later revisions.
 Also return "branch": a short name that says what this change delivers, as <type>/<topic> in lower case with dashes, e.g. "feat/csv-export" or "fix/login-timeout". Follow the project's documented branch convention if it has one; else the type is feat, fix, refactor, test, docs or chore. Keep it unchanged when you revise the plan.
 ${PLAN_FORMAT}
 Give each task a "check": one cheap shell command scoped to that task's files or package, which the factory runs after the task (e.g. \`pnpm --filter api build\`, \`eslint src/auth/*.ts\`, \`go build ./auth/...\`, \`pytest tests/test_auth.py\`). A test-builder task's "check" only lints and format-checks its files (e.g. \`ruff check tests/test_auth.py\`), because the code they import does not exist yet. If the project has a type checker, put the type check of those files in its "typeCheck" (e.g. \`mypy tests/test_auth.py\`), with nothing ignored: the factory runs it once all the code is written and sends errors to the test builder. A code task's check type-checks its own source files only, not tests, even if the requirement says otherwise. The "commands" run once at the end of the build; in big repos and monorepos choose ones that stay scoped and affordable (affected packages, not the whole world).`;
@@ -220,7 +231,23 @@ export function planPrompt(
   const use = known
     ? `${known}\nBuild every "check" and "typeCheck" from these, joined with &&. Add no options. Use each part's commands only for its own files. If a task needs a check that is not listed, choose one yourself.`
     : "";
-  return `${context(state, inputs)}\n\n# Your job\nWrite the implementation plan and split it into small tasks a fresh builder can do from its task card alone.\n${PLAN_QUESTIONS}${PLAN_OUTPUT}${pin}${use}${note ? `\n\n# This workflow\n${note}` : ""}`;
+  return `${context(state, inputs)}\n\n# Your job\nWrite the implementation plan and split it into tasks a fresh builder can do from its task card alone.\n${PLAN_QUESTIONS}${PLAN_OUTPUT}${pin}${use}${note ? `\n\n# This workflow\n${note}` : ""}`;
+}
+
+/** Rewriting a whole plan to change a few sentences is slow, and output is the most expensive kind of token. */
+const REVISION_OUTPUT = `Return only what changes, in the same structured output. Whatever you leave blank ("", [] or {}) stays exactly as it is, so never repeat unchanged text.
+- "edits": small changes, each {task?, field, old, new}. Without "task", "field" is "body" or "summary"; with a task id it is "title", "description", "interfaces", "acceptance", "check" or "typeCheck".
+  - Text: "old" is copied exactly from the current text and long enough to occur only once; "new" replaces it. To add text, quote the sentence before it and repeat that in "new". "old" is "" only if the field is empty.
+  - "acceptance": "old" is one complete item; "" adds an item, and an empty "new" removes one.
+  - "check" and "typeCheck": "new" is the complete command; "old" is ignored.
+- "tasks": complete cards, only for a new task, or one whose agent, deps or files change or that changes almost entirely. The same id replaces the old card.
+- "removeTasks": ids of tasks to drop.
+- "declined": only findings you decline now. To take back an earlier entry, repeat its "issue" with an empty "reason".
+- "summary", "body", "commands", "branch": blank, unless you replace one completely.
+Keep the plan and its cards consistent: a changed fact may appear in the body, the summary and several cards. The body keeps its fixed headings and its limit of ${limitText("plan.md")}.`;
+
+export function revisionFailedPrompt(problems: string[]): string {
+  return `Your last answer could not be applied, so nothing of it was:\n${problems.map((p) => `- ${p}`).join("\n")}\n\nReturn the complete revision again, relative to the plan before that answer. For each part that failed, return the whole card in "tasks", or the full "body", instead of an edit.\n${REVISION_OUTPUT}`;
 }
 
 export function planFixPrompt(
@@ -230,12 +257,12 @@ export function planFixPrompt(
   const also = minor.length
     ? `\n\nThey also noted these smaller points:\n${findingLines(minor)}`
     : "";
-  return `Independent reviewers raised these blocking findings:\n${findingLines(findings)}${also}\n\nFix each one in the plan and its task cards, or decline it with a reason in "declined". ${ASK_IF_USERS_CHOICE} Produce the full revised plan.\n${PLAN_OUTPUT}`;
+  return `Independent reviewers raised these blocking findings:\n${findingLines(findings)}${also}\n\nFix each one in the plan and its task cards, or decline it with a reason in "declined". ${ASK_IF_USERS_CHOICE}\n${REVISION_OUTPUT}`;
 }
 
 /** The last revision: the user gets a plan with nothing left hanging. */
 export function planSettlePrompt(findings: (Finding & { agent?: string })[]): string {
-  return `The reviews are over; the user sees your next version. Settle every remaining point:\n${findingLines(findings)}\n\nFor each one, make the smallest fix in the plan and the task cards it affects, or decline it with a reason in "declined" if it is wrong or out of scope. ${ASK_IF_USERS_CHOICE} Change nothing else, and never undo what the user wrote or asked for. Keep earlier entries in "declined". List a choice that changes what the user gets under "Choices made for you". Produce the full plan.\n${PLAN_OUTPUT}`;
+  return `The reviews are over; the user sees your next version. Settle every remaining point:\n${findingLines(findings)}\n\nFor each one, make the smallest fix in the plan and the task cards it affects, or decline it with a reason in "declined" if it is wrong or out of scope. ${ASK_IF_USERS_CHOICE} Change nothing else, and never undo what the user wrote or asked for. List a choice that changes what the user gets under "Choices made for you".\n${REVISION_OUTPUT}`;
 }
 
 export function planNotesPrompt(notes: string): string {
@@ -311,16 +338,29 @@ export function commandFixPrompt(name: string, cmd: string, output: string): str
   return `\`${name}\` (\`${cmd}\`) fails on this branch:\n\n${output}\n\nFix the code so it passes, and rerun only that command to verify. ${NO_SILENCING} Do not modify locked test paths; if a test seems wrong, say so in your final text instead of editing it.`;
 }
 
+export interface ReviewScope {
+  leftOut?: string[]; // changed files the diff does not show
+  earlier?: { files: string[]; findings: Finding[] }; // set if the diff starts at this role's last review
+}
+
 export function codeReviewPrompt(
   state: RunState,
   diff: string,
   checks: Checks = {},
   passed: string[] = [],
+  scope: ReviewScope = {},
 ): string {
+  const { leftOut = [], earlier } = scope;
+  const out = leftOut.length
+    ? `\n\n# Changed files left out of the diff\nTo save space. Open one if your role needs it.\n${leftOut.map((f) => `- ${f}`).join("\n")}`
+    : "";
+  const again = earlier
+    ? `\n\n# This is a later round\nYour role already reviewed the rest of this change. The diff holds only what changed since then; the worktree has all of it. Files of the whole change:\n${earlier.files.map((f) => `- ${f}`).join("\n")}\n\nFindings of your role in the last round:\n${findingLines(earlier.findings) || "(none)"}\nCheck each one in the current code. Return those that are still true again, with the same severity unless it changed, and leave out the fixed ones.`
+    : "";
   const done = passed.length
     ? `\n\n# Commands that already passed on exactly this code\n${passed.join("\n")}\nDo not rerun them in full. Spend your time on what tools cannot find.`
     : "";
-  return `${context(state, ["plan.md"])}\n\n# Diff under review\n\`\`\`diff\n${diff}\n\`\`\`${checksText(checks)}${done}\n\n# Your job\nReview this change for correctness and the concerns of your role.\n${VERDICT_OUTPUT}`;
+  return `${context(state, ["plan.md"])}\n\n# Diff under review\n\`\`\`diff\n${diff}\n\`\`\`${out}${again}${checksText(checks)}${done}\n\n# Your job\nReview this change for correctness and the concerns of your role.\n${VERDICT_OUTPUT}`;
 }
 
 export function reviewFixPrompt(findings: (Finding & { agent?: string })[]): string {

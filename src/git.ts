@@ -203,8 +203,16 @@ export function resetHard(cwd: string, ref: string): void {
   git(["clean", "-fd"], cwd);
 }
 
-export function diff(cwd: string, from: string, to = "HEAD"): string {
-  return git(["diff", `${from}...${to}`], cwd);
+/** The diff from..HEAD, without the files in `leaveOut` (exact paths). */
+export function diff(cwd: string, from: string, leaveOut: string[] = []): string {
+  const paths = leaveOut.map((f) => `:(top,exclude,literal)${f}`);
+  return git(["diff", `${from}...HEAD`, ...(paths.length ? ["--", ":/", ...paths] : [])], cwd);
+}
+
+/** Files changed from..HEAD. A rename counts as both names; -z keeps unusual names as they are. */
+export function committedFiles(cwd: string, from: string): string[] {
+  const out = git(["diff", "--no-renames", "--name-only", "-z", `${from}...HEAD`], cwd);
+  return out.split("\0").filter(Boolean);
 }
 
 export function mergeBranch(cwd: string, branch: string): boolean {

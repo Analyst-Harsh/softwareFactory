@@ -63,6 +63,10 @@ export const DEFAULT_LOCKED_PATHS = [
   "re:_test\\.py$",
 ];
 
+/** Written by package managers: long, and nobody reviews them line by line. */
+export const LOCK_FILE =
+  /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|deno\.lock|uv\.lock|poetry\.lock|pdm\.lock|Pipfile\.lock|Cargo\.lock|Gemfile\.lock|composer\.lock|mix\.lock|go\.sum)$/;
+
 /** .claude/guardrails.json: Claude settings (deny rules + sandbox) applied to every factory agent. */
 export interface Guardrails {
   permissions: { deny: string[] };
@@ -157,6 +161,8 @@ const AgentFrontmatter = z.object({
   maxTurns: z.number().int().positive().optional(),
   budgetUsd: z.number().positive().optional(),
   canEditTests: z.boolean().optional(),
+  skipTests: z.boolean().optional(),
+  onlyNewChanges: z.boolean().optional(),
 });
 
 /** Split "---\nyaml\n---\nbody" frontmatter. */
@@ -172,6 +178,8 @@ export function parseAgentFile(text: string, fallbackName: string): AgentDef {
     maxTurns: fm.maxTurns,
     budgetUsd: fm.budgetUsd,
     canEditTests: fm.canEditTests,
+    skipTests: fm.skipTests,
+    onlyNewChanges: fm.onlyNewChanges,
   };
 }
 

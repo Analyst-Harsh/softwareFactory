@@ -18,6 +18,7 @@ import {
   type GatePhaseT,
   type ImplementPhaseT,
   isLockedPath,
+  LOCK_FILE,
   loadAgents,
   loadGuardrails,
   loadWorkflow,
@@ -35,6 +36,7 @@ import {
   suggestedFix,
 } from "./problem.js";
 import * as P from "./prompts.js";
+import { revisePlan } from "./revision.js";
 import * as st from "./state.js";
 import type {
   AgentDef,
@@ -43,6 +45,7 @@ import type {
   Finding,
   HumanIO,
   PlanOutput,
+  PlanRevision,
   Problem,
   ProblemAnswer,
   ProblemChoice,
@@ -429,11 +432,14 @@ async function review(
   ctx: Ctx,
   phase: string,
   reviewers: string[],
-  prompt: string,
+  prompt: string | ((reviewer: string) => string),
   askOnCrash = false, // code review: no later step would show that a reviewer never finished
 ) {
   const ask = (name: string) =>
-    call<Verdict>(ctx, phase, name, { prompt, schema: P.VERDICT_SCHEMA });
+    call<Verdict>(ctx, phase, name, {
+      prompt: typeof prompt === "string" ? prompt : prompt(name),
+      schema: P.VERDICT_SCHEMA,
+    });
   const results = await Promise.all(reviewers.map(ask));
   for (const [i, name] of reviewers.entries()) {
     while (askOnCrash && (!results[i].ok || !results[i].output)) {
@@ -494,7 +500,37 @@ async function review(
       data: { agent, verdict: v.verdict, findings: v.findings },
     });
   });
-  return { statuses, passed, blocking, all };
+  const finished = reviewers.filter((_, i) => results[i].ok && results[i].output);
+  return { statuses, passed, blocking, all, finished };
+}
+
+const MAX_DIFF = 150_000;
+
+/** What a reviewer said last, and the commit it said that about (unset if it did not see all of its diff). */
+interface Reviewed {
+  commit?: string;
+  findings: Blocking[];
+}
+
+/** The part of the change one code reviewer gets to see. Agent files that set nothing get all of it. */
+function reviewView(ctx: Ctx, name: string, last?: Reviewed) {
+  const { worktree: wt, baseRef } = ctx.state;
+  const agent = ctx.agents.get(name);
+  const since = agent?.onlyNewChanges ? last?.commit : undefined;
+  const leftOut = git
+    .committedFiles(wt, since ?? baseRef)
+    // The usual test paths only: a project may lock other files too, and those must be seen.
+    .filter(
+      (f) => LOCK_FILE.test(f) || (agent?.skipTests && isLockedPath(f, DEFAULT_LOCKED_PATHS)),
+    );
+  let diff = git.diff(wt, since ?? baseRef, leftOut);
+  const complete = diff.length <= MAX_DIFF;
+  if (!complete)
+    diff = `${diff.slice(0, MAX_DIFF)}\n…[diff truncated at 150k chars; inspect the worktree for the rest]`;
+  const earlier = since
+    ? { files: git.committedFiles(wt, baseRef), findings: last?.findings ?? [] }
+    : undefined;
+  return { diff, complete, scope: { leftOut, earlier } };
 }
 
 const findingLine = (f: Blocking) =>
@@ -723,27 +759,72 @@ const normIssue = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim().sli
 const firstPlanPrompt = (ctx: Ctx, phase: EgmPhaseT) =>
   P.planPrompt(ctx.state, phase.inputs, ctx.wf.commands, ctx.wf.checks, phase.note);
 
+/** Puts the planner's changes on the plan. If they don't fit, it is asked again; then the user decides. */
+async function applyRevision(
+  ctx: Ctx,
+  phase: EgmPhaseT,
+  base: PlanOutput,
+  first: AgentResult<PlanRevision>,
+  fresh: string,
+): Promise<AgentResult<PlanOutput>> {
+  const key = `${phase.id}:elephant`;
+  let r = first;
+  for (let failed = 0; ; failed++) {
+    const plan = r.output ? revisePlan(base, r.output) : ["no structured plan was returned"];
+    if (!Array.isArray(plan)) return { ...r, output: plan };
+    logProblem(ctx, phase.id, `the planner's changes did not fit the plan:\n${plan.join("\n")}`);
+    let prompt = P.revisionFailedPrompt(plan);
+    if (failed) {
+      const a = await askProblem(ctx, phase.id, {
+        what: `${phase.elephant}'s changes do not fit the plan`,
+        cause: plan,
+        where: `${phase.id} · ${phase.elephant}`,
+        tried: tries(failed + 1),
+        fixes: [`[r] asks ${phase.elephant} to write the changed parts out in full`],
+        choices: [
+          writeTo(phase.elephant, 0),
+          { action: "retry", label: `Let ${phase.elephant} try again` },
+        ],
+        pause: "this step starts over on resume",
+      });
+      if (a.message) prompt += `\n\n${P.userNote(a.message)}`;
+    }
+    const o = { schema: P.PLAN_SCHEMA, prompt, resume: r.sessionId };
+    r = await callOrAsk<PlanRevision>(
+      ctx,
+      phase.id,
+      phase.elephant,
+      o,
+      key,
+      `${fresh}\n\n${prompt}`,
+    );
+  }
+}
+
 async function elephant(
   ctx: Ctx,
   phase: EgmPhaseT,
   prompt: string,
   resume?: string,
   interactive = false, // may ask the user before writing the plan
+  base?: PlanOutput, // set = the answer holds only the changes to this plan
 ): Promise<PlanOutput> {
   const key = `${phase.id}:elephant`;
   const same = { schema: P.PLAN_SCHEMA, maxQuestionRounds: 1 };
-  const plan0 = resume && st.readArtifact(ctx.state, phase.output);
+  const now = (name: string) => st.readArtifact(ctx.state, name) ?? "(none)";
+  // A new session knows nothing of the plan so far.
+  const fresh = resume
+    ? `${firstPlanPrompt(ctx, phase)}\n\n# Current plan\n${now(phase.output)}\n\n# Current tasks\n${now("tasks.json")}\n\n${prompt}`
+    : prompt;
   let r = await callOrAsk<PlanOutput>(
     ctx,
     phase.id,
     phase.elephant,
     { ...same, prompt, resume, interactive },
     key,
-    // A new session knows nothing of the plan so far.
-    resume
-      ? `${firstPlanPrompt(ctx, phase)}\n\n# Current plan\n${plan0 ?? "(none)"}\n\n${prompt}`
-      : prompt,
+    fresh,
   );
+  if (base) r = await applyRevision(ctx, phase, base, r, fresh);
   const problems = r.ok && r.output ? P.planFormatProblems(r.output.body) : [];
   if (problems.length && r.sessionId) {
     // Asked once: a plan in the wrong shape is still usable, so it never blocks the run.
@@ -752,9 +833,12 @@ async function elephant(
     // stays the plan's own, because a different one throws away the session's whole prompt cache.
     const o = { ...same, prompt: P.planFormatPrompt(problems), resume: r.sessionId };
     const again = await call<PlanOutput>(ctx, phase.id, phase.elephant, o, key);
-    if (again.ok && again.output) {
+    if (again.ok && again.output?.body.trim()) {
       const { summary, body } = again.output;
-      r = { ...r, output: { ...r.output, summary, body } as PlanOutput };
+      r = {
+        ...r,
+        output: { ...r.output, summary: summary || r.output?.summary, body } as PlanOutput,
+      };
     }
   }
   if (!r.ok || !r.output)
@@ -865,7 +949,7 @@ async function egmPhase(ctx: Ctx, phase: EgmPhaseT, revise?: string): Promise<vo
       safePoint(ctx);
       log(ctx, phase.id, `the planner settles the last ${all.length} finding(s)`);
       const session = ctx.state.sessions[key];
-      plan = await elephant(ctx, phase, P.planSettlePrompt(all), session, true);
+      plan = await elephant(ctx, phase, P.planSettlePrompt(all), session, true, plan);
     }
     const details = [
       ...latest.values(),
@@ -905,6 +989,7 @@ async function egmPhase(ctx: Ctx, phase: EgmPhaseT, revise?: string): Promise<vo
       ),
       ctx.state.sessions[key],
       true,
+      plan,
     );
   }
 }
@@ -1767,16 +1852,25 @@ async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
 
   if (!phase.reviewers.length) return;
   const max = phase.maxRetries;
+  const last = new Map<string, Reviewed>();
   for (let round = 1, left = max; ; round++) {
     safePoint(ctx);
-    let d = git.diff(wt, state.baseRef);
-    if (d.length > 150_000)
-      d = `${d.slice(0, 150_000)}\n…[diff truncated at 150k chars; inspect the worktree for the rest]`;
-    const prompt = P.codeReviewPrompt(state, d, ctx.wf.checks, passed);
-    delete b.unfinished?.["code review"]; // each review covers the whole change
-    const { blocking, all } = await review(ctx, phase.id, phase.reviewers, prompt, true);
-    // Each review covers the whole change, so the last one says what is still open.
-    state.openFindings = all.map(findingLine);
+    const commit = git.head(wt);
+    const views = new Map(phase.reviewers.map((r) => [r, reviewView(ctx, r, last.get(r))]));
+    const prompt = (r: string) => {
+      const v = views.get(r) as ReturnType<typeof reviewView>;
+      return P.codeReviewPrompt(state, v.diff, ctx.wf.checks, passed, v.scope);
+    };
+    delete b.unfinished?.["code review"]; // this review says what is open now
+    const res = await review(ctx, phase.id, phase.reviewers, prompt, true);
+    const { blocking, all, finished } = res;
+    // Each reviewer repeats what is still true, so its last answer is complete. One that crashed keeps its earlier one.
+    for (const r of finished)
+      last.set(r, {
+        commit: views.get(r)?.complete ? commit : undefined,
+        findings: all.filter((f) => f.agent === r),
+      });
+    state.openFindings = [...last.values()].flatMap((l) => l.findings.map(findingLine));
     save(ctx);
     if (!blocking.length) return;
     // Route each finding to the task that owns its file: that task's builder fixes it, resuming the

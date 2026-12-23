@@ -45,7 +45,7 @@ would use:
 - **Tests first, and locked.** Acceptance tests are written before the code, and builders can't edit them.
 - **Small, focused builders.** Each task runs in a fresh agent that sees only its own task card, verified
   by its own scoped check, with a commit per task. Independent tasks build in parallel.
-- **Reviewed at the end.** Code, quality and security reviewers check the full diff; blocking findings go
+- **Reviewed at the end.** Code, quality and security reviewers check the change; blocking findings go
   back to the builder that wrote the code.
 - **Safe by default.** Its own git worktree and branch, never merges or pushes, a sandbox, secret-free
   environment, blocked cloud and publish commands, and a hard budget.

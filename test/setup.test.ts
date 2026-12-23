@@ -247,7 +247,7 @@ describe("prompts", () => {
     expect(p).toContain("check");
     expect(p).toContain("scoped");
     expect(p).toContain("monorepos");
-    expect(planFixPrompt([])).toContain("monorepos");
+    expect(planFixPrompt([])).toContain("only what changes"); // its session has the rules already
     expect(planNotesPrompt("n")).toContain("monorepos");
   });
 

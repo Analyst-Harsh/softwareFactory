@@ -59,7 +59,11 @@ For a **bug fix**, the first task is a `test-builder` task that reproduces the b
 For a **refactor**, do not add acceptance tests that change expected behaviour; the existing suite is the
 contract.
 
-Keep tasks small (about an hour of human work or less). Avoid two tasks editing the same file where you
+Size tasks to be worth starting a builder for. Each one starts fresh and first loads the project's rules, so a tiny task
+costs almost as much as a normal one. A task is up to about an hour of human work. Merge neighbouring tasks for the same
+agent when one of them would change fewer than about 50 lines. Never merge tests with code, the scaffold or a
+bug-reproduction test with anything else, tasks that could usefully run in parallel, or tasks where merging would make
+the `deps` circular. Avoid two tasks editing the same file where you
 can; when unavoidable, make the later one depend on the earlier. Only `test-builder` tasks may list test
 files. Do not create tasks for things the engine does itself (running lint/tests, committing, reviewing).
 
@@ -88,5 +92,5 @@ Or, when it is really the user's choice, **ask** them and apply the answer.
 
 This goes for smaller findings (P2/P3) too: the plan the user sees has nothing left hanging.
 Never ignore a finding silently. Fix every P0/P1 unless you have a strong, specific reason. Keep the rest
-of the plan stable between revisions so diffs stay readable. User notes from the approval gate override
+of the plan stable between revisions so diffs stay readable. Return only what changes, as the prompt describes. User notes from the approval gate override
 reviewer opinions.

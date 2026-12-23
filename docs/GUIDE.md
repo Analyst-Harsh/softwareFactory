@@ -241,6 +241,9 @@ system prompt (appended to the Claude Code preset).
 | `model` | `opus`, `sonnet`, `haiku`, a full model id, or `inherit` |
 | `maxTurns` | Turn cap per call |
 | `budgetUsd` | Cost cap per call |
+| `canEditTests` | May change test files (the test builder) |
+| `skipTests` | Code review: changed test files are listed but not shown (security reviewer) |
+| `onlyNewChanges` | Code review: after the first round, show only what changed since its last review, with its earlier findings (security and quality reviewers) |
 
 The 11 built-in agents (in the package's `.claude/agents/`):
 
@@ -325,6 +328,10 @@ Unknown agent names fail fast when the workflow loads.
   review finding goes to the fixer (or the owning task's builder), up to `maxRetries` times. After
   that, you decide ([how](#when-something-goes-wrong)). A commit your repo's git hooks refuse is retried the same way;
   the factory never skips hooks.
+- **Small plan revisions:** after a review, the planner returns only its changes and the factory puts them on the plan. If
+  one doesn't fit, none are applied and the planner is asked again; after that, you decide.
+- **Smaller code reviews:** lock files are listed for every reviewer, not shown. The code reviewer sees everything else in
+  every round. Your own reviewers do too, unless their agent file sets `skipTests` or `onlyNewChanges`.
 - **Checks after review fixes:** the final commands run again after every round of review fixes, before the next review.
   If the builders changed nothing, you decide instead of paying for another review. A failure you accept isn't
   fixed again in that session, but a new error in the same command is.

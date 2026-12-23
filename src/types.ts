@@ -43,6 +43,20 @@ export interface PlanOutput extends DocOutput {
   branch?: string; // descriptive branch name, e.g. feat/todo-list
 }
 
+/** One change to a plan. Without `task`, `field` is "body" or "summary". */
+export interface PlanEdit {
+  task?: string;
+  field: string;
+  old: string;
+  new: string;
+}
+
+/** What the planner returns for review findings: only what changes; blank or left out = unchanged. */
+export interface PlanRevision extends PlanOutput {
+  edits?: PlanEdit[];
+  removeTasks?: string[];
+}
+
 export interface Commands {
   install?: string;
   build?: string;
@@ -60,6 +74,8 @@ export interface AgentDef {
   maxTurns?: number;
   budgetUsd?: number; // per-call cap, maps to maxBudgetUsd
   canEditTests?: boolean; // may edit lockedPaths (the test builder); unset → the workflow's testBuilder
+  skipTests?: boolean; // code review: test files are listed, not shown
+  onlyNewChanges?: boolean; // code review: later rounds show what changed since its last review
 }
 
 // ---------- events (events.jsonl is the GUI contract) ----------

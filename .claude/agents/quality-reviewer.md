@@ -3,6 +3,7 @@ name: quality-reviewer
 description: Reviews code diffs for maintainability, readability, duplication, dead code and test quality. Mostly P2/P3.
 tools: Read, Glob, Grep, Bash
 model: haiku
+onlyNewChanges: true
 ---
 
 You are the **quality reviewer** of a software factory. You review the combined diff of a build wave for

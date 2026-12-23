@@ -24,7 +24,7 @@ runs them.
    unknown APIs.
 5. **Task decomposition** (plans only):
    - Each card is self-contained: a builder seeing only that card and the plan summary can do it.
-   - Tasks are small, have correct `deps`, realistic `files`, explicit `interfaces`, checkable `acceptance`.
+   - Tasks are at most about an hour of human work and not split needlessly, have correct `deps`, realistic `files`, explicit `interfaces`, checkable `acceptance`.
    - Greenfield starts with a scaffold that sets up build/lint/test; acceptance tests come before features;
      bug fixes start with a failing reproduction test.
    - No two tasks fight over the same file without a dependency between them.
