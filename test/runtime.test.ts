@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Options, PermissionResult, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { afterEach, describe, expect, it } from "vitest";
@@ -219,6 +219,7 @@ describe("runAgent", () => {
       network: { allowedDomains: ["registry.npmjs.org"] },
     });
     expect(seen?.sandbox?.filesystem?.denyRead).toContain("/repo/.env");
+    expect(seen?.sandbox?.filesystem?.allowWrite).toEqual([join(homedir(), ".cache", "uv")]);
     const settings = seen?.settings as { permissions: { deny: string[] } };
     expect(settings.permissions.deny).toContain("Read(~/.aws/**)"); // from .claude/guardrails.json
     expect(settings.permissions.deny).toContain("Bash(kubectl:*)");

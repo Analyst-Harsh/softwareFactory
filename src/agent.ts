@@ -262,7 +262,10 @@ export const runAgent: RunAgent = async <T = unknown>(
     options.sandbox = {
       ...guard.sandbox,
       network: { ...guard.sandbox.network, allowedDomains: o.sandbox.allowedDomains },
-      filesystem: { denyRead: denyReadPaths(guard.permissions.deny, cwd) },
+      filesystem: {
+        denyRead: denyReadPaths(guard.permissions.deny, cwd),
+        allowWrite: [join(homedir(), ".cache", "uv")], // uv fails without its cache, even for `uv run`
+      },
     };
 
   let result: AgentResult<T> = {
