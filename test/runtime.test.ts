@@ -213,6 +213,9 @@ describe("runAgent", () => {
     expect(seen?.tools).toEqual(["Read", "Write", "AskUserQuestion"]);
     expect(seen?.allowedTools).toBeUndefined();
     expect(seen?.maxBudgetUsd).toBe(2);
+    expect(seen?.systemPrompt).toMatchObject({
+      append: expect.stringContaining("follow the project's guidelines"),
+    });
     expect(seen?.sandbox).toMatchObject({
       enabled: true,
       failIfUnavailable: true, // fails closed

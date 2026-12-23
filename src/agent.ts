@@ -44,6 +44,12 @@ export type RunAgent = <T = unknown>(o: RunAgentOptions) => Promise<AgentResult<
 
 type QueryFn = (p: { prompt: string; options?: Options }) => AsyncIterable<SDKMessage>;
 let queryImpl: QueryFn = query;
+/** Added to every agent's prompt: the built-in agents are generic, the repo's own rules are not. */
+const PROJECT_FIRST = `
+
+# Project guidelines come first
+Where the instructions above differ from the project's own guidelines (CLAUDE.md and the files it points to) on design, code style, naming, tests, configuration or dependencies, follow the project's guidelines. The factory's rules on your output format, scope, locked files, which commands to run, and commits always stand.`;
+
 /** Test seam: feed a fake message stream. Call with no argument to restore the real SDK. */
 export function setQueryImpl(fn?: QueryFn): void {
   queryImpl = fn ?? query;
@@ -235,7 +241,7 @@ export const runAgent: RunAgent = async <T = unknown>(
 
   const options: Options = {
     cwd,
-    systemPrompt: { type: "preset", preset: "claude_code", append: agent.prompt },
+    systemPrompt: { type: "preset", preset: "claude_code", append: agent.prompt + PROJECT_FIRST },
     settingSources: ["project"],
     model: agent.model,
     maxTurns: agent.maxTurns,

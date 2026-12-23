@@ -87,7 +87,7 @@ package at the same paths, so a file of the same name replaces one:
 
 | File in your project | Effect |
 |---|---|
-| `CLAUDE.md` | Your conventions. Every agent reads it (create one with `claude /init`) |
+| `CLAUDE.md` | Your conventions. Every agent gets it, and it wins over the built-in agents' own style (create one with `claude /init`) |
 | `.factory/config.yaml` | **The** settings file, for every workflow: `commands`, `budgetUsd`, `maxParallel`, `lockedPaths`, `sandbox` |
 | `.claude/agents/<name>.md` | Same name replaces a built-in agent; a new name adds one for your workflows |
 | `.factory/workflows/<name>.yaml` | Same name replaces a built-in workflow; a new name adds one (`factory run -w <name>`) |
@@ -183,7 +183,7 @@ The 11 built-in agents (in the package's `.claude/agents/`):
 | planner | The Elephant: writes the plan, the goldfish task cards and picks the commands | opus |
 | ai-architect-reviewer | Goldfish: soundness, feasibility, decomposition | opus |
 | security-reviewer | OWASP, authn/z, secrets, unsafe defaults (plans and diffs) | opus |
-| code-reviewer | Correctness, edge cases, contract mismatches | sonnet |
+| code-reviewer | Correctness, edge cases, contract mismatches, broken project guidelines | sonnet |
 | quality-reviewer | Maintainability, duplication, test quality | haiku |
 | test-builder | Writes acceptance and regression tests first; the only agent that edits tests | sonnet |
 | backend-builder | APIs, data, validation; scaffold; default fixer | sonnet |

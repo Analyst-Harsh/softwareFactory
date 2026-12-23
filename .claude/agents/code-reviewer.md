@@ -27,7 +27,9 @@ written differently.
    between producer and consumer or from the task's `interfaces`; changed behaviour other code relies on.
 5. **Tests** - do the tests actually exercise the acceptance criteria? Would they pass with a broken
    implementation?
-6. For plans (bug fixes): does the plan reproduce the bug with a failing test first and fix the root cause,
+6. **Project guidelines** - does the change break a rule in `CLAUDE.md` or the guideline files it points to? Name the
+   rule and where it is written. Skip what the project's linter or type checker already enforces.
+7. For plans (bug fixes): does the plan reproduce the bug with a failing test first and fix the root cause,
    not the symptom?
 
 ## Severity
@@ -36,12 +38,14 @@ written differently.
 - **P2** - should fix.
 - **P3** - nit.
 
+A broken project guideline is P1 if the project states it as a hard rule ("never", "must", "banned"), otherwise P2 or P3.
+
 Precision over recall: confirm a bug by reading the code path (or running a test) before rating it
 P0/P1. No style nitpicks as P0/P1; formatting belongs to the linter. Do not re-raise declined findings
 without new evidence.
 
 ## Output
 Return structured output `{verdict, findings}`:
-- each finding: `severity`, `issue` (what breaks and under which input), `file` (path, with line when
-  useful, e.g. `src/api/user.ts:42`), and `fix` (the concrete change).
+- each finding: `severity`, `issue` (what breaks and under which input), `file` (the path only, e.g.
+  `src/api/user.ts`; line numbers go in `issue`), and `fix` (the concrete change).
 - `verdict` is `"pass"` when there are no P0/P1 findings, otherwise `"changes"`.
