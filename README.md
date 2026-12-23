@@ -99,6 +99,7 @@ See the [guide](docs/GUIDE.md) for questions, gates, pause/resume and cleanup.
 |---|---|---|
 | **Start a new project** | `factory run "todo CLI in node"` in an empty folder | Scaffold first (manifest, linter, test runner), then tests, then code. The folder becomes a git repo |
 | **Add a feature to your repo** | `factory run "add password reset via email"` | A change proposal names the files it will touch; your existing tests run first as a baseline and must stay green |
+| **Make a small change** | `factory run -w small "add a --json flag to list"` | One plan with its acceptance criteria, one review, one approval, then the full build and code review |
 | **Fix a bug** | `factory run -w bugfix "deleting a missing todo crashes"` | Shorter flow: the first task is a failing test that reproduces the bug, then the fix |
 | **Refactor safely** | `factory run -w refactor "split storage into its own module"` | No new behaviour; the existing suite must stay green |
 | **Fit your team's process** | add `.factory/workflows/hotfix.yaml`, run `-w hotfix` | Reorder or drop phases, add gates, swap agents or models, all in YAML and Markdown |
@@ -111,6 +112,7 @@ to pick the commands (`npm test`, `pytest`, `go test ./...`, …) and shows them
 
 ```
 feature (default)  clarify ─► ✋ ─► overview ─► ✋ ─► plan (Elephant ⇄ Goldfish) ─► ✋ ─► build ─► you merge
+small              plan with acceptance criteria (one review) ─► ✋ ─► build ─► you merge
 bugfix             clarify ─► plan: reproduction test first ─► ✋ ─► build ─► you merge
 refactor           plan ─► ✋ ─► build (behaviour unchanged, suite green) ─► you merge
 
@@ -133,13 +135,15 @@ Real runs, on Claude API pricing (budgets cap every run; the default feature bud
 | This repo: regenerate the plan after an edit at the gate | 4 tasks, 7 files, +274 lines | $3.60 |
 
 The cost so far is always on screen, and `factory status` lists cost and tokens per run.
+When a run ends it shows the cost of each step, what caused extra review rounds, repeated tasks and how often you were asked;
+`factory status <id>` shows the same later.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `factory run "<requirement>"` | Start a run using the `feature` workflow. |
-| `factory run -w <workflow> "<req>"` | Use `.factory/workflows/<workflow>.yaml` or the built-in one, e.g. `-w bugfix`, `-w refactor`. |
+| `factory run -w <workflow> "<req>"` | Use `.factory/workflows/<workflow>.yaml` or the built-in one, e.g. `-w small`, `-w bugfix`, `-w refactor`. |
 | `factory resume [id]` | Continue a paused run (latest if no id). |
 | `factory config [-w name]` | Show the effective settings for a workflow: built-in or project file, commands, sandbox, guardrails, agents. |
 | `factory status` | List runs with status, phase, cost and the reason for any pause. |

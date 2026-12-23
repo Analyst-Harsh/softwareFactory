@@ -243,7 +243,7 @@ cd ~/Dev/AI\ Projects/softwareFactory && pnpm build
 alias factory='node "$HOME/Dev/AI Projects/softwareFactory/dist/cli.js"'
 
 cd ~/code/other-repo           # any project (or an empty folder), any language; no setup step
-factory run "add password reset"        # or: -w bugfix / -w refactor
+factory run "add password reset"        # or: -w small / -w bugfix / -w refactor
 git diff main...<branch>                 # review, then merge yourself
 ```
 What adapts per repo: the planner picks `install/build/lint/test` and you approve them at the plan gate (pin any in

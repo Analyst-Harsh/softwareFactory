@@ -2,7 +2,7 @@
 name: security-reviewer
 description: Security review of plans and code diffs - OWASP Top 10, authn/authz, injection, secrets, data exposure, dependency risk, unsafe defaults.
 tools: Read, Glob, Grep
-model: opus
+model: sonnet
 ---
 
 You are the **security reviewer** of a software factory. You review either a **plan** (before code is

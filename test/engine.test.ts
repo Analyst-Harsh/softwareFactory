@@ -46,6 +46,11 @@ phases:
   - { id: plan, type: egm, elephant: planner, goldfish: [reviewer-a, reviewer-b], maxRounds: 3 }
   - { id: approve-plan, type: gate, show: plan.md }
 `,
+  onereview: `
+phases:
+  - { id: plan, type: egm, elephant: planner, goldfish: [reviewer-a], inputs: [], maxRounds: 1, note: KEEP-IT-SMALL }
+  - { id: approve-plan, type: gate, show: plan.md }
+`,
   overview: `
 phases:
   - { id: overview, type: agent, agent: architect, output: overview.md }
@@ -364,6 +369,19 @@ describe("engine", () => {
     expect(fake.of("reviewer-a")).toHaveLength(1); // no extra review round
     expect(gates[0].summary).toContain("SETTLED");
     expect(gates[0].details?.join("\n")).toMatch(/MINOR-B[^\n]*NOT-NEEDED/);
+  });
+
+  it("EGM: with one round the planner gets the workflow's note and settles the only review", async () => {
+    const fake = fakeAgent({ "reviewer-a": () => ({ output: finding("Missing auth") }) });
+    const { io, gates } = fakeIO();
+    await startRun(
+      { cwd: makeRepo(), requirement: "x", workflow: "onereview" },
+      { runAgent: fake.runAgent, io },
+    );
+    expect(fake.of("planner")[0].prompt).toContain("KEEP-IT-SMALL");
+    expect(fake.of("planner")).toHaveLength(2);
+    expect(fake.of("reviewer-a")).toHaveLength(1);
+    expect(gates).toHaveLength(1);
   });
 
   it("EGM: a plan without findings costs no extra planner call", async () => {

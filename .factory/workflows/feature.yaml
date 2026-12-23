@@ -27,12 +27,13 @@ budgetUsd: 50
 #   gate      - stop and show artifact `show` for approval: [v]iew [d]iff [e]dit [c]hanges [a]pprove [q]uit.
 #   egm       - Elephant-Goldfish planning. `elephant` (long-lived session) writes `output` (default
 #               plan.md) plus tasks.json; each `goldfish` reviewer checks it with fresh context. Loops until
-#               no P0/P1 findings or `maxRounds`, then the next gate shows any open findings.
+#               no P0/P1 findings or `maxRounds`; the planner then fixes or declines whatever is left.
+#               `note` is extra text for the planner about this workflow (see small.yaml).
 #   implement - build tasks.json in order on the run's branch. `testBuilder` tasks run first and their
 #               tests get locked; `builders` are the agents tasks may be assigned to; each task must
 #               pass its own `check` command (chosen by the planner); the project's build, lint and test
-#               commands run once when all tasks are done, then `reviewers` check the diff. P0/P1 findings go to the builder whose task owns the file (else `fixer`); a failing final command goes to `fixer`,
-#               up to `maxRetries` times, then you decide. Edits to files a task did not list are logged as
+#               commands run once when all tasks are done, then `reviewers` check the diff. P0/P1 findings and
+#               failing final commands go to the builder whose task owns the file (else `fixer`), up to `maxRetries` times, then you decide. Edits to files a task did not list are logged as
 #               warnings and listed at the end of the run. `parallel` (default true) runs independent
 #               tasks with non-overlapping files in parallel worktrees (at most `maxParallel` from
 #               .factory/config.yaml at once); set false to build one task at a time.

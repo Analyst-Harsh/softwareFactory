@@ -27,6 +27,7 @@ import {
   agentBreakdown,
   branchLabel,
   breakdownTable,
+  runReport,
   runTokensCell,
   summaryLines,
   tokenSummary,
@@ -87,6 +88,7 @@ function summary(s: RunState): void {
   );
   for (const l of summaryLines(s)) console.log(l);
   console.log(`  cost:     ${money(s.costUsd)}`);
+  for (const l of runReport(readEvents(s.repoRoot, s.id))) console.log(l);
   console.log(`  tokens:   ${tokenSummary(s.tokens)}`);
   const outside = Object.entries(s.build?.outOfScope ?? {});
   if (outside.length) {
@@ -185,6 +187,7 @@ program
         console.error(`warning: skipped ${b.skipped} malformed line(s) in events.jsonl`);
       if (b.rows.length === 0) console.log(`No agent events recorded for run ${id}.`);
       else printTable(breakdownTable(b));
+      for (const l of runReport(readEvents(root, id))) console.log(l);
     }
   });
 

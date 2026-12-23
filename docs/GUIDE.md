@@ -132,7 +132,7 @@ sandbox:
 |---|---|---|
 | `commands.{install,build,lint,test}` | chosen by the planner | Commands the engine runs. Pinned keys win over the planner's, one by one |
 | `checks.<part>.{paths,lint,types,test}` | none | Known-good commands for single files; add one part per project in a monorepo. The planner builds task checks from them, and reviewers use them. `{files}` stands for paths from the repo root |
-| `budgetUsd` | the workflow's (`50` feature, `15` bugfix, `25` refactor) | Hard cap for the whole run |
+| `budgetUsd` | the workflow's (`50` feature, `10` small, `15` bugfix, `25` refactor) | Hard cap for the whole run |
 | `maxParallel` | `2` | The most tasks that build at once in one wave. The phase's `parallel: false` still forces one at a time |
 | `lockedPaths` | `tests/`, `test/`, `__tests__/`, JS/TS `*.test\|spec.*`, Go `*_test.go`, Python `test_*.py` / `*_test.py` | Paths builders may not modify. `dir/` = folder, plain = exact path, `re:` = regex. Agents with `canEditTests: true` (the test-builder) are exempt |
 | `sandbox.enabled` | `true` | Bash sandbox for agents. Fails closed: if it can't start, the run stops |
@@ -169,12 +169,15 @@ Phase types (each needs a unique `id`):
 |---|---|
 | `agent` | `agent`, `output` (artifact name), `inputs` (`[]`), `interactive` (`false`), `maxQuestionRounds` (`3`) |
 | `gate` | `show` (artifact name), `title` |
-| `egm` | `elephant`, `goldfish` (≥1), `inputs` (`[requirements.md, overview.md]`), `output` (`plan.md`, plus `tasks.json`), `maxRounds` (`3`) |
+| `egm` | `elephant`, `goldfish` (≥1), `inputs` (`[requirements.md, overview.md]`), `output` (`plan.md`, plus `tasks.json`), `maxRounds` (`3`), `note` (extra text for the planner about this workflow) |
 | `implement` | `builders` (≥1, allowed `task.agent` values), `testBuilder` (`test-builder`), `reviewers` (`[]`), `fixer` (`backend-builder`), `maxRetries` (`2`), `parallel` (`true`) |
 
 Shipped workflows:
 
 - **feature**: clarify → approve requirements → overview → approve overview → plan (EGM) → approve plan → build.
+- **small**: plan, with the acceptance criteria in it and one review by code-reviewer → approve → build.
+  For a change you can describe in one or two sentences: one part of the code, about 3 tasks or fewer, no new
+  dependency or big design decision. If the request is bigger, the plan says so at the top. $10 budget.
 - **bugfix**: clarify (at most 2 rounds) → plan, whose first task is a failing reproduction test,
   reviewed by code-reviewer → approve → build. $15 budget.
 - **refactor**: plan (EGM) → approve → build. Behavior must not change, and the existing suite must stay
@@ -202,7 +205,7 @@ The 11 built-in agents (in the package's `.claude/agents/`):
 | architect | Writes the overview or change proposal | opus |
 | planner | The Elephant: writes the plan, the goldfish task cards and picks the commands | opus |
 | ai-architect-reviewer | Goldfish: soundness, feasibility, decomposition | opus |
-| security-reviewer | OWASP, authn/z, secrets, unsafe defaults (plans and diffs) | opus |
+| security-reviewer | OWASP, authn/z, secrets, unsafe defaults (plans and diffs) | sonnet |
 | code-reviewer | Correctness, edge cases, contract mismatches, broken project guidelines | sonnet |
 | quality-reviewer | Maintainability, duplication, test quality | haiku |
 | test-builder | Writes acceptance and regression tests first; the only agent that edits tests | sonnet |

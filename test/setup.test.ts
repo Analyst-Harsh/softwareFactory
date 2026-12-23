@@ -60,7 +60,7 @@ describe("built-ins live in the package's own .claude/ and .factory/", () => {
     expect(workflowPath(d, "feature")).toBe(join(d, ".factory", "workflows", "feature.yaml"));
   });
   it("built-in workflows load and hold no settings of their own", () => {
-    for (const w of ["feature", "bugfix", "refactor"]) {
+    for (const w of ["feature", "small", "bugfix", "refactor"]) {
       const wf = loadWorkflow(dir(), w, loadAgents(dir()));
       expect(wf.commands).toEqual({});
       expect(wf.sandbox.enabled).toBe(true);
@@ -249,6 +249,17 @@ describe("prompts", () => {
     expect(p).toContain("monorepos");
     expect(planFixPrompt([])).toContain("monorepos");
     expect(planNotesPrompt("n")).toContain("monorepos");
+  });
+
+  it("the small workflow has one plan review and one gate, and tells the planner its rules", () => {
+    const wf = loadWorkflow(dir(), "small", loadAgents(dir()));
+    expect(wf.phases.map((p) => p.type)).toEqual(["egm", "gate", "implement"]);
+    const plan = wf.phases[0];
+    if (plan.type !== "egm") throw new Error("expected the plan phase");
+    expect(plan).toMatchObject({ maxRounds: 1, inputs: [], goldfish: ["code-reviewer"] });
+    const state = { requirement: "x" } as RunState;
+    expect(planPrompt(state, [], {}, {}, plan.note)).toContain("## Done when");
+    expect(planPrompt(state, [])).not.toContain("# This workflow");
   });
 
   it("plan prompt shows pinned commands so checks use the same runner", () => {

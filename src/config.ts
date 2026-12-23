@@ -38,6 +38,7 @@ const EgmPhase = z.object({
   inputs: z.array(z.string()).default(["requirements.md", "overview.md"]),
   output: z.string().default("plan.md"), // also writes tasks.json next to it
   maxRounds: z.number().int().positive().default(3),
+  note: z.string().optional(), // what the planner must know about this workflow
 });
 
 const ImplementPhase = z.object({

@@ -210,6 +210,7 @@ export function planPrompt(
   inputs: string[],
   pinned: Commands = {},
   checks: Checks = {},
+  note?: string,
 ): string {
   const cmds = Object.entries(pinned).filter(([, v]) => v);
   const pin = cmds.length
@@ -219,7 +220,7 @@ export function planPrompt(
   const use = known
     ? `${known}\nBuild every "check" and "typeCheck" from these, joined with &&. Add no options. Use each part's commands only for its own files. If a task needs a check that is not listed, choose one yourself.`
     : "";
-  return `${context(state, inputs)}\n\n# Your job\nWrite the implementation plan and split it into small tasks a fresh builder can do from its task card alone.\n${PLAN_QUESTIONS}${PLAN_OUTPUT}${pin}${use}`;
+  return `${context(state, inputs)}\n\n# Your job\nWrite the implementation plan and split it into small tasks a fresh builder can do from its task card alone.\n${PLAN_QUESTIONS}${PLAN_OUTPUT}${pin}${use}${note ? `\n\n# This workflow\n${note}` : ""}`;
 }
 
 export function planFixPrompt(

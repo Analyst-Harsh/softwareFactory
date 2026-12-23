@@ -1,0 +1,44 @@
+# softwareFactory workflow: small
+#
+#   factory run -w small "reject a negative seed with a clear error"
+#
+# For a change you can describe in one or two sentences: one part of the code, about 3 tasks or fewer,
+# no new dependency and no big design decision. Anything larger is safer with `feature`.
+# There is no requirements or overview document; the planner writes the acceptance criteria into the plan.
+# See feature.yaml for a description of every field and phase type.
+
+name: small
+description: Plan with acceptance criteria -> one review -> approve -> build with reviews.
+
+budgetUsd: 10                 # whole-run cap in USD
+
+# Commands, locked test paths and the sandbox are repo settings: see .factory/config.yaml in the README.
+
+phases:
+  # One review; the planner then settles every finding, so you see a finished plan.
+  - id: plan
+    type: egm
+    elephant: planner
+    goldfish: [code-reviewer]
+    inputs: []
+    maxRounds: 1
+    note: >-
+      This is the workflow for small changes, so there is no requirements document. Directly after
+      "In short", add a section "## Done when": at most 8 numbered acceptance criteria (AC-1, AC-2, ...),
+      each one plain sentence that a test can check, error cases included. The task cards refer to these.
+      Plan about 3 tasks or fewer. If the request needs a new dependency, a big design decision or changes
+      across several parts of the project, start "In short" with "This is too big for the small workflow;
+      run it with `feature`." and the reason, then plan only the first useful part.
+
+  - id: approve-plan
+    type: gate
+    show: plan.md
+    title: Approve plan
+
+  - id: build
+    type: implement
+    builders: [uiux-builder, backend-builder, infra-builder]
+    testBuilder: test-builder
+    reviewers: [code-reviewer, quality-reviewer, security-reviewer]
+    fixer: backend-builder
+    maxRetries: 2

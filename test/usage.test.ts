@@ -6,6 +6,7 @@ import {
   agentBreakdown,
   branchLabel,
   breakdownTable,
+  runReport,
   runTokensCell,
   summaryLines,
   tokenSummary,
@@ -221,6 +222,58 @@ describe("breakdownTable", () => {
     const jsonl = [end("claude-a-1"), end("claude-a-1"), end("claude-a-2")].join("\n");
     expect(breakdownTable(agentBreakdown(jsonl))[1]?.[1]).toBe("claude-a-1, claude-a-2");
   });
+});
+
+describe("runReport", () => {
+  const on = (phase: string, type: string, agent: string | undefined, data: object) =>
+    JSON.stringify({ ts: "t", runId: "r", type, phase, agent, data });
+  const end = (phase: string, agent: string, costUsd: number) =>
+    on(phase, "agent_end", agent, { costUsd });
+  const verdict = (phase: string, agent: string, severity?: string) =>
+    on(phase, "review", agent, { findings: severity ? [{ severity, issue: "bad\nedge" }] : [] });
+
+  it("shows cost per step, the cause of each extra round, retries and questions", () => {
+    const lines = runReport(
+      [
+        on("plan", "question", "planner", { questions: [{}, {}] }),
+        on("plan", "question", "planner", { answers: {} }),
+        end("plan", "planner", 1),
+        end("plan", "arch", 0.5),
+        end("plan", "sec", 0.25),
+        verdict("plan", "arch", "P1"),
+        verdict("plan", "sec", "P1"),
+        end("plan", "planner", 1),
+        end("plan", "arch", 0.5),
+        verdict("plan", "arch", "P2"),
+        on("build", "task", "api", { taskId: "T1", status: "retry" }),
+        on("build", "log", undefined, { message: "Asked: Retry?\nAnswer: yes" }),
+        end("build", "api", 0.75),
+        "not json",
+      ].join("\n"),
+    );
+    expect(lines).toEqual([
+      "  by step:  plan $3.25 · build $0.75",
+      "  extra review rounds: 1, caused by:",
+      "    plan: P1 arch: bad edge",
+      "  task retries: T1 ×1",
+      "  you were asked: 2 question(s) by agents, 1 by the factory",
+    ]);
+  });
+
+  it("counts no extra round when the planner only settles, or the user asks for changes", () => {
+    const settled = [verdict("plan", "arch", "P1"), end("plan", "planner", 1)];
+    const none = "  extra review rounds: 0";
+    expect(runReport(settled.join("\n"))).toContain(none);
+    const changed = [
+      ...settled,
+      on("approve", "gate", undefined, { status: "decided", decision: "changes" }),
+      end("plan", "planner", 1),
+      verdict("plan", "arch"),
+    ];
+    expect(runReport(changed.join("\n"))).toContain(none);
+  });
+
+  it("says nothing for a run without agent calls", () => expect(runReport("")).toEqual([]));
 });
 
 describe("runTokensCell", () => {

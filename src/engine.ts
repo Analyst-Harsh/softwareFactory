@@ -617,23 +617,10 @@ async function egmPhase(ctx: Ctx, phase: EgmPhaseT, revise?: string): Promise<vo
     phase: phase.id,
     data: { type: "egm", round: 1, maxRounds: phase.maxRounds },
   });
+  const first = P.planPrompt(ctx.state, phase.inputs, ctx.wf.commands, ctx.wf.checks, phase.note);
   let plan = revise
-    ? await elephant(
-        ctx,
-        phase,
-        resume
-          ? revise
-          : `${P.planPrompt(ctx.state, phase.inputs, ctx.wf.commands, ctx.wf.checks)}\n\n${revise}`,
-        resume,
-        true,
-      )
-    : await elephant(
-        ctx,
-        phase,
-        P.planPrompt(ctx.state, phase.inputs, ctx.wf.commands, ctx.wf.checks),
-        undefined,
-        true,
-      );
+    ? await elephant(ctx, phase, resume ? revise : `${first}\n\n${revise}`, resume, true)
+    : await elephant(ctx, phase, first, undefined, true);
   const seen = new Set<string>();
   // One that passed is not asked again in later rounds: the code review sees the result anyway.
   let reviewers = phase.goldfish;

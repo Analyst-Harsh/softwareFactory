@@ -128,6 +128,66 @@ export function breakdownTable(b: { rows: AgentUsageRow[]; total: AgentUsageRow 
   ];
 }
 
+/** Where the money went and what made the run longer, from its events. */
+export function runReport(jsonl: string): string[] {
+  const cost = new Map<string, number>();
+  const reviewers = new Set<string>();
+  const open = new Map<string, { why: string; revised: boolean }>(); // phase -> its last blocking finding
+  const rounds: string[] = [];
+  const retries = new Map<string, number>();
+  let byAgents = 0;
+  let byFactory = 0;
+  for (const line of jsonl.split("\n")) {
+    let ev: unknown;
+    try {
+      ev = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!isObj(ev)) continue;
+    const data = isObj(ev.data) ? ev.data : {};
+    const phase = String(ev.phase ?? "");
+    const agent = String(ev.agent ?? "");
+    const last = open.get(phase);
+    if (ev.type === "agent_end") {
+      cost.set(phase, (cost.get(phase) ?? 0) + num(data.costUsd));
+      if (last && !reviewers.has(`${phase}:${agent}`)) last.revised = true;
+    } else if (ev.type === "review") {
+      reviewers.add(`${phase}:${agent}`);
+      if (last?.revised) {
+        rounds.push(`    ${phase}: ${last.why}`);
+        open.delete(phase);
+      }
+      const findings = Array.isArray(data.findings) ? data.findings.filter(isObj) : [];
+      const f = findings.find((x) => x.severity === "P0" || x.severity === "P1");
+      if (f && !open.has(phase)) {
+        const issue = String(f.issue).replace(/\s+/g, " ");
+        const short = issue.length > 140 ? `${issue.slice(0, 139)}…` : issue;
+        open.set(phase, { why: `${f.severity} ${agent}: ${short}`, revised: false });
+      }
+    } else if (ev.type === "gate" && data.decision === "changes") {
+      open.clear(); // the next round is the user's request, not a finding
+    } else if (ev.type === "task" && data.status === "retry") {
+      const id = String(data.taskId);
+      retries.set(id, (retries.get(id) ?? 0) + 1);
+    } else if (ev.type === "question" && Array.isArray(data.questions)) {
+      byAgents += data.questions.length;
+    } else if (ev.type === "log" && String(data.message).startsWith("Asked: ")) {
+      byFactory++;
+    }
+  }
+  if (!cost.size) return [];
+  const steps = [...cost].map(([p, c]) => `${p} ${fmtCost(c)}`).join(" · ");
+  const again = [...retries].map(([id, n]) => `${id} ×${n}`).join(", ");
+  return [
+    `  by step:  ${steps}`,
+    `  extra review rounds: ${rounds.length}${rounds.length ? ", caused by:" : ""}`,
+    ...rounds,
+    ...(again ? [`  task retries: ${again}`] : []),
+    `  you were asked: ${byAgents} question(s) by agents, ${byFactory} by the factory`,
+  ];
+}
+
 export function runTokensCell(t?: unknown): string {
   return isObj(t) ? fmtTokens(tokensTotal(t)) : NONE;
 }
