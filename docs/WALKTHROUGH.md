@@ -52,8 +52,9 @@ narrow jobs** (Stripe's "blueprint" pattern):
 ```
 src/
   cli.ts        commander entry: run | resume | status | config | gui; preflight check
-  engine.ts     ★ the orchestrator: phases, EGM loop, build loop, resume    (937 lines)
+  engine.ts     ★ the orchestrator: phases, EGM loop, build loop, resume
   agent.ts      ★ runAgent(): the only place that calls the SDK             (runAgent)
+  problem.ts    a failure as readable text: useful lines, wording, layout
   prompts.ts    JSON schemas + prompt builders for every agent role
   config.ts     zod schemas: workflow YAML, .factory/config.yaml settings, agent frontmatter; built-in lookup (PKG)
   state.ts      run folder, atomic state.json, artifact revisions, events.jsonl
@@ -61,7 +62,7 @@ src/
   cleanup.ts    releaseWorktree() on success, cleanRuns() for `factory clean`
   usage.ts      token/cost math + per-agent breakdown (built by the factory itself)
   types.ts      shared contracts: RunState, FactoryEvent, HumanIO, Task, Verdict…
-  ui/           InkIO (dashboard) · PlainIO · AnswersIO · model.ts reducer · gui.ts
+  ui/           InkIO (dashboard) · PlainIO · AnswersIO · ProblemPanel · model.ts reducer · gui.ts
 .claude/        agents/*.md (11 built-in agents) · guardrails.json (published) · settings.json (this repo only)
 .factory/       workflows/*.yaml (built-in workflows). A project file at the same path replaces one by name
 test/           vitest: fake SDK stream + fake HumanIO + real git in temp repos
@@ -98,7 +99,8 @@ hard-killed runs as paused too.
 
 **④ Every agent call goes through one function** (`call` → `agent.ts runAgent`). `call()` passes in
 the worktree cwd, the sandbox settings and an `emit` callback, then adds the cost to `state.costUsd`,
-stores the SDK `sessionId`, and asks once if the run's `budgetUsd` is crossed.
+stores the SDK `sessionId`, and asks once if the run's `budgetUsd` is crossed. If the agent stopped on a usage limit or empty credits
+(`limit` in its result), it throws `Paused`.
 
 **⑤ Phase types** (`runPhase`):
 
@@ -180,18 +182,20 @@ for each task (safePoint before each):
    runAgent(builder, task card, lockedPaths)        // test-builder: no lock
    checks: agent ok? · revertLocked · taskCheck = only the task's own `check` (if any)
    fail → resume the same session with the command and output tail, up to maxRetries (stops early if a retry changed nothing;
-          correctCheck offers the user a repaired check) → failure names a locked test?
-          offerTestFix asks to let the test builder correct it (once) → then io.confirm (escalate)
-   git commitAll "factory(T7): …"; refused by a git hook → same retries with its output, then pause
+          an agent's repaired check asks at once) → askProblem: message (retries reset) · retry · tests · check · accept · pause
+   git commitAll "factory(T7): …"; refused by a git hook → same retries with its output, then askProblem without accept
    state.build.lastTaskCommit = HEAD
-checkTestTypes: each test task's `typeCheck` → test builder → fixer → io.confirm
-final: finalCommands = build → lint → test once each, offerTestFix if a locked test is named, else the builder that owns the named file (builderFor), else the fixer (up to maxRetries)
+checkTestTypes: each test task's `typeCheck` → test builder → fixer → askProblem
+final: finalCommands = build → lint → test once each, askProblem before the first fix if a locked test is named, else the builder that owns the named file (builderFor), else the fixer (up to maxRetries), then askProblem
        reviewers on the full diff → P0/P1 to the owning builder → finalCommands again → next review
 ```
 - Each task's `check` is chosen by the planner (scoped, cheap), shown at the plan gate as `Checks:` (`(no check)` if
   none). `planChecks` drops checks the guardrails block: the task stays and a log line is written.
   `planPrompt` lists the commands pinned in `.factory/config.yaml`, so checks use the same runner. In `taskCheck`,
-  exit 127 (command not found) skips the builder retries and goes straight to `io.confirm` (skip the check or pause).
+  exit 127 (command not found) skips the builder retries and goes straight to `askProblem`.
+- `askProblem` is the only way a failure reaches the user. It takes turns (one open question at a time), writes the
+  complete output to `problems/<n>.txt`, treats an answer that was not offered as pause, and throws `Paused`.
+  Once the run is stopping it asks nothing more. `problem.ts` picks the useful lines and lays them out for every UI.
 - Project commands run async (`sh` spawns with the scrubbed env and keeps a rolling output tail), so the dashboard
   and pause keep working; pause takes effect after the running command finishes.
 - Full tests are **not** run per task on purpose: acceptance tests for later tasks fail until those tasks are built.
@@ -208,6 +212,7 @@ final: finalCommands = build → lint → test once each, offerTestFix if a lock
 .factory/runs/<id>/state.json      phaseIndex · sessions{} · artifacts{} · costUsd · build{taskIndex,lastTaskCommit}
 .factory/runs/<id>/events.jsonl    append-only event log (the GUI's contract)
 .factory/runs/<id>/errors.log      only the problems, readable: `errorEntry` picks them out of the events
+.factory/runs/<id>/problems/       the complete output behind each problem you were shown
 .factory/runs/<id>/artifacts/      requirements.v1.md, plan.v2.md, tasks.json …
 ```
 Resume only happens at **safe points**: between phases, at gates, after each task commit. On resume in the build
@@ -215,7 +220,7 @@ phase the worktree is `resetHard` to `lastTaskCommit` and the task is re-run, so
 
 ### 5.7 Events → UI
 - Every event goes through `emit()` → `appendEvent()` (file) **and** `io.notify()` (live).
-- **Ink dashboard** (`ui/InkIO.tsx`): a small external store + `useSyncExternalStore`. `ask/gate/confirm` push
+- **Ink dashboard** (`ui/InkIO.tsx`): a small external store + `useSyncExternalStore`. `ask/gate/confirm/problem` push
   a pending panel onto a queue and return a Promise that resolves when you finish the panel. The engine just
   `await`s the human. `pauseRequested()` reads a flag set by `[p]` or the first Ctrl-C.
 - **Reducer** `ui/model.ts reduce` is pure: events become phases, agents, log, cost and tokens. The web GUI
@@ -231,7 +236,7 @@ phase the worktree is `resetHard` to `lastTaskCommit` and the task is re-run, so
 | Change process (skip overview, add a gate) | Edit `.factory/workflows/*.yaml` | No |
 | Different models or cost | `model:` / `budgetUsd:` in agent frontmatter | No |
 | A new phase type | Add it to `PhaseSchema` (`config.ts`), handle it in `runPhase` (`engine.ts`) | Yes, about 1 function |
-| A new UI (for example Slack approvals) | Implement the `HumanIO` interface (`types.ts`: ask/gate/confirm/notify) and register it in `ui/index.ts` | Yes, about 1 class |
+| A new UI (for example Slack approvals) | Implement the `HumanIO` interface (`types.ts`: ask/gate/confirm/problem/notify) and register it in `ui/index.ts` | Yes, about 1 class |
 | Test an engine change | Copy `test/engine.test.ts`: a fake `RunAgent` writes files, a fake IO scripts decisions, real git runs in a temp repo | No SDK calls, no cost |
 
 ---

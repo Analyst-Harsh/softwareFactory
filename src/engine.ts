@@ -1,6 +1,6 @@
 import { copyFileSync, existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import {
   type AgentResult,
@@ -25,6 +25,15 @@ import {
   type Workflow,
 } from "./config.js";
 import * as git from "./git.js";
+import {
+  agentError,
+  clean,
+  failureKey,
+  keyLines,
+  lastWords,
+  problemText,
+  suggestedFix,
+} from "./problem.js";
 import * as P from "./prompts.js";
 import * as st from "./state.js";
 import type {
@@ -34,6 +43,9 @@ import type {
   Finding,
   HumanIO,
   PlanOutput,
+  Problem,
+  ProblemAnswer,
+  ProblemChoice,
   RunState,
   Task,
   Verdict,
@@ -50,9 +62,11 @@ interface Ctx {
   deps: EngineDeps;
   wf: Workflow;
   agents: Map<string, AgentDef>;
-  budgetAsk?: Promise<boolean>; // shared budget confirmation (parallel reviewers ask once)
-  acceptedFailures?: Set<string>; // final commands the user chose to leave failing
-  needsInstall?: Set<string>; // worktrees whose install failed or hasn't run yet: installed before the next checks
+  budgetAsk?: Promise<unknown>; // shared budget question (parallel reviewers ask once)
+  accepted?: Map<string, Set<string>>; // final command -> the error lines the user chose to leave
+  needsInstall?: Map<string, string>; // worktrees to install before the next checks -> output of the failed install, if any
+  asking?: Promise<void>; // settles when the open problem is answered: one question at a time
+  stopping?: string; // why the run is about to pause: no more questions
 }
 
 type Blocking = Finding & { agent: string };
@@ -154,6 +168,7 @@ export async function startRun(
 export async function resumeRun(state: RunState, deps: EngineDeps): Promise<RunState> {
   state.status = "running";
   state.note = undefined;
+  state.problem = undefined;
   st.saveState(state);
   emitRaw(state, deps.io, {
     type: "run_start",
@@ -182,12 +197,165 @@ const log = (ctx: Ctx, phase: string, message: string) =>
 /** Like log, but also written to the run's errors.log. */
 const logProblem = (ctx: Ctx, phase: string, message: string) =>
   emit(ctx, { type: "log", phase, data: { message, problem: true } });
-/** Ask yes/no and record the question and the answer in the run's events. */
-async function confirm(ctx: Ctx, phase: string, message: string): Promise<boolean> {
-  const yes = await ctx.deps.io.confirm(message);
-  log(ctx, phase, `Asked: ${message}\nAnswer: ${yes ? "yes" : "no"}`);
-  return yes;
+interface Ask extends Omit<Problem, "file" | "no" | "choices"> {
+  choices: ProblemChoice[]; // without pause
+  no?: Problem["no"];
+  pause?: string; // what pausing here means
+  output?: string; // complete output, for the problem file
 }
+
+/**
+ * Show a failure and wait for the user's decision; pausing throws. Nothing is ever accepted without them:
+ * an answer that was not offered counts as pause.
+ */
+async function askProblem(ctx: Ctx, phase: string, a: Ask): Promise<ProblemAnswer> {
+  const turn = ctx.asking;
+  let release = () => {};
+  ctx.asking = new Promise((r) => {
+    release = r;
+  });
+  try {
+    await turn;
+    if (ctx.stopping) {
+      logProblem(
+        ctx,
+        phase,
+        `not asked, because the run is pausing: ${a.what}\n${a.cause[0] ?? ""}`,
+      );
+      throw new Paused(ctx.stopping);
+    }
+    const { pause, output, no = "pause", ...rest } = a;
+    const p: Problem = {
+      ...rest,
+      says: a.says && { ...a.says, text: lastWords(a.says.text) },
+      no,
+      choices: [
+        ...a.choices,
+        { action: "pause", label: `Pause the run${pause ? ` (${pause})` : ""}` },
+      ],
+      file: "",
+    };
+    const full = [
+      problemText(p),
+      output && `===== Complete output =====\n${clean(output)}`,
+      a.says && `===== Complete answer of ${a.says.agent} =====\n${clean(a.says.text)}`,
+    ];
+    p.file = st.writeProblem(ctx.state, `${full.filter(Boolean).join("\n\n")}\n`);
+    emit(ctx, {
+      type: "problem",
+      phase,
+      data: { status: "open", title: p.what, detail: p.cause.join("\n"), file: p.file },
+    });
+    let answer = await ctx.deps.io.problem(p);
+    if (!p.choices.some((c) => c.action === answer.action)) answer = { action: "pause" };
+    emit(ctx, { type: "problem", phase, data: { status: "answered", title: p.what, ...answer } });
+    if (answer.action === "pause") {
+      ctx.stopping = p.what;
+      ctx.state.problem = p;
+      save(ctx);
+      throw new Paused(p.what);
+    }
+    return answer;
+  } finally {
+    release();
+  }
+}
+
+/** Leave a failure as it is; the closing summary lists it. */
+function leaveFailing(ctx: Ctx, what: string, why: string): void {
+  if (!ctx.state.build) return;
+  ctx.state.build.unfinished = { ...ctx.state.build.unfinished, [what]: why };
+  save(ctx);
+}
+
+const suggests = (agent: string, text = "") => {
+  const fix = suggestedFix(text);
+  return fix ? [`${agent} suggests: ${fix}`] : [];
+};
+
+/** What helps after an agent call that ended with an error. */
+function agentFixes(ctx: Ctx, name: string, error = ""): string[] {
+  const agent = ctx.agents.get(name);
+  const file = `.claude/agents/${name}.md`;
+  const where = existsSync(join(ctx.state.repoRoot, file))
+    ? `in ${file}`
+    : `in your own copy of the built-in agent, ${file}`;
+  if (error === "error_max_turns")
+    return [
+      "It ran out of steps: [r] lets it carry on from where it stopped",
+      ...(agent?.maxTurns
+        ? [
+            `If that repeats, raise maxTurns (now ${agent.maxTurns}) ${where}, then pause and resume`,
+          ]
+        : []),
+    ];
+  if (error === "error_max_budget_usd")
+    return [
+      `[r] gives it the same amount again; or raise budgetUsd ${where}, then pause and resume`,
+    ];
+  if (/log ?in|authenticat|unauthori[sz]ed|api key|\b401\b/i.test(error))
+    return ["Run `claude` in another terminal and log in, then choose [r]"];
+  return ["If this looks temporary, like a network problem, choose [r]"];
+}
+
+const byHand = (ctx: Ctx, cwd: string) =>
+  `Or fix it yourself in ${relative(ctx.state.repoRoot, cwd)}, then choose [r]. Don't pause first: pausing discards edits`;
+
+/** "[m] …, then 2 fresh retries" */
+const writeTo = (agent: string, retries: number): ProblemChoice => ({
+  action: "message",
+  label: `Write a message to ${agent}${retries ? `; it then has ${retries} fresh ${retries === 1 ? "retry" : "retries"}` : ""}`,
+});
+
+const accept = (label: string, what: string, more = ""): ProblemChoice => ({
+  action: "accept",
+  label: `Accept: ${label}`,
+  confirm: `The run continues with this problem left as it is.${more ? ` ${more}` : ""} The closing summary lists ${what} under "left failing".`,
+});
+
+const tries = (n: number) => (n < 2 ? "1 try" : `${n} tries: the first and ${n - 1} more`);
+
+/** These sessions work and just ran out of room, so they can carry on. */
+const RAN_OUT = /^error_max_(turns|budget_usd)$/;
+
+/** An agent the run can't do without: when it fails, the user decides how it tries again. */
+async function callOrAsk<T>(
+  ctx: Ctx,
+  phase: string,
+  agentName: string,
+  o: Partial<RunAgentOptions> & { prompt: string },
+  key: string,
+  fresh: string, // the complete prompt, for a new session
+): Promise<AgentResult<T>> {
+  let r = await call<T>(ctx, phase, agentName, o, key);
+  for (let broken = 0; !r.ok || (o.schema && !r.output && !r.text); ) {
+    const ranOut = RAN_OUT.test(r.error ?? "");
+    if (!ranOut) broken++;
+    const a = await askProblem(ctx, phase, {
+      what: `${agentName} could not finish the ${phase} step`,
+      cause: [`${agentName} ${sentence(agentError(r.error, ctx.agents.get(agentName)))}`],
+      where: `${phase} · ${agentName}`,
+      says: { agent: agentName, text: r.text },
+      fixes: [
+        ...suggests(agentName, r.text),
+        ...agentFixes(ctx, agentName, r.error),
+        "This can't be accepted: the next steps need its document",
+      ],
+      choices: [writeTo(agentName, 0), { action: "retry", label: `Let ${agentName} try again` }],
+      pause: "this step starts over on resume",
+    });
+    // A session that failed twice for another reason is probably the problem itself.
+    const session = ranOut ? r.sessionId : broken < 2 ? (o.resume ?? r.sessionId) : undefined;
+    const prompt = !session ? fresh : !ranOut && session === o.resume ? o.prompt : P.CARRY_ON;
+    const note = a.message ? `\n\n${P.userNote(a.message)}` : "";
+    r = await call<T>(ctx, phase, agentName, { ...o, prompt: prompt + note, resume: session }, key);
+  }
+  return r;
+}
+
+/** "ran out of steps …" follows the agent's name; anything else is quoted after a colon. */
+const sentence = (s: string) => (/^(ran|reached|did|stopped) /.test(s) ? s : `stopped: ${s}`);
+
 const save = (ctx: Ctx) => st.saveState(ctx.state);
 
 function safePoint(ctx: Ctx): void {
@@ -232,22 +400,65 @@ async function call<T>(
   state.tokens = addTokens(state.tokens, res.tokens);
   if (sessionKey && res.sessionId) state.sessions[sessionKey] = res.sessionId;
   save(ctx);
-  if (state.costUsd >= ctx.wf.budgetUsd) {
-    ctx.budgetAsk ??= confirm(
-      ctx,
-      phase,
-      `Budget $${ctx.wf.budgetUsd} reached ($${state.costUsd.toFixed(2)} spent). Continue?`,
-    );
-    if (!(await ctx.budgetAsk)) throw new Paused(`budget $${ctx.wf.budgetUsd} reached`);
+  if (res.limit) {
+    ctx.stopping ??= `Claude can't continue: ${res.limit}`;
+    throw new Paused(ctx.stopping);
+  }
+  if (state.costUsd >= ctx.wf.budgetUsd && !ctx.stopping) {
+    ctx.budgetAsk ??= askProblem(ctx, phase, {
+      what: `The run reached its $${ctx.wf.budgetUsd} budget`,
+      cause: [`$${state.costUsd.toFixed(2)} spent so far`],
+      where: phase,
+      fixes: ["Raise budgetUsd in .factory/config.yaml, then pause and resume with the new budget"],
+      choices: [
+        {
+          action: "accept",
+          label: "Continue without a budget",
+          confirm:
+            "The run keeps spending and does not ask about the budget again until you resume it.",
+        },
+      ],
+    });
+    await ctx.budgetAsk;
   }
   return res;
 }
 
 /** Run reviewers fresh and in parallel; collect statuses and blocking (P0/P1) findings. */
-async function review(ctx: Ctx, phase: string, reviewers: string[], prompt: string) {
-  const results = await Promise.all(
-    reviewers.map((name) => call<Verdict>(ctx, phase, name, { prompt, schema: P.VERDICT_SCHEMA })),
-  );
+async function review(
+  ctx: Ctx,
+  phase: string,
+  reviewers: string[],
+  prompt: string,
+  askOnCrash = false, // code review: no later step would show that a reviewer never finished
+) {
+  const ask = (name: string) =>
+    call<Verdict>(ctx, phase, name, { prompt, schema: P.VERDICT_SCHEMA });
+  const results = await Promise.all(reviewers.map(ask));
+  for (const [i, name] of reviewers.entries()) {
+    while (askOnCrash && (!results[i].ok || !results[i].output)) {
+      const { error, text } = results[i];
+      const a = await askProblem(ctx, phase, {
+        what: `${name} did not finish its review`,
+        cause: [
+          `${name} ${sentence(agentError(error ?? "no structured output", ctx.agents.get(name)))}`,
+        ],
+        where: `${phase} · code review · ${name}`,
+        says: { agent: name, text },
+        fixes: agentFixes(ctx, name, error).filter((f) => !f.includes("carry on")),
+        choices: [
+          { action: "retry", label: `Run ${name} again, from the start` },
+          accept(`continue without ${name}'s review`, "the code review"),
+        ],
+        pause: "the finished tasks are kept",
+      });
+      if (a.action === "accept") {
+        leaveFailing(ctx, "code review", `${name} did not finish`);
+        break;
+      }
+      results[i] = await ask(name);
+    }
+  }
   const statuses: string[] = [];
   const passed: boolean[] = []; // per reviewer; a crashed one has not passed
   const blocking: Blocking[] = [];
@@ -256,7 +467,7 @@ async function review(ctx: Ctx, phase: string, reviewers: string[], prompt: stri
     const agent = reviewers[i];
     const v = r.output;
     if (!r.ok || !v) {
-      // ponytail: a crashed reviewer doesn't block; it shows at the gate instead
+      // ponytail: a crashed plan reviewer doesn't block; it shows at the gate instead
       passed.push(false);
       statuses.push(`${agent}: error (${r.error ?? "no verdict"})`);
       emit(ctx, {
@@ -399,7 +610,7 @@ async function agentPhase(ctx: Ctx, phase: AgentPhaseT, notes?: string): Promise
       ? P.revisePrompt(notes)
       : `${base}\n\n${P.revisePrompt(notes)}`
     : base;
-  let r = await call<DocOutput>(
+  let r = await callOrAsk<DocOutput>(
     ctx,
     phase.id,
     phase.agent,
@@ -411,9 +622,8 @@ async function agentPhase(ctx: Ctx, phase: AgentPhaseT, notes?: string): Promise
       resume,
     },
     phase.id,
+    notes ? `${base}\n\n${P.revisePrompt(notes)}` : base,
   );
-  if (!r.ok)
-    throw new Error(`${phase.agent} failed in phase ${phase.id}: ${r.error ?? "unknown error"}`);
   const long = P.lengthProblems(phase.output, r.output?.body ?? r.text);
   if (long.length && r.sessionId) {
     // Asked once, like a badly formatted plan: a long document is still usable.
@@ -510,6 +720,9 @@ function producerOf(ctx: Ctx, phase: GatePhaseT) {
 
 const normIssue = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim().slice(0, 80);
 
+const firstPlanPrompt = (ctx: Ctx, phase: EgmPhaseT) =>
+  P.planPrompt(ctx.state, phase.inputs, ctx.wf.commands, ctx.wf.checks, phase.note);
+
 async function elephant(
   ctx: Ctx,
   phase: EgmPhaseT,
@@ -517,29 +730,32 @@ async function elephant(
   resume?: string,
   interactive = false, // may ask the user before writing the plan
 ): Promise<PlanOutput> {
-  const ask = (o: { prompt: string; resume?: string; interactive?: boolean }) =>
-    call<PlanOutput>(
-      ctx,
-      phase.id,
-      phase.elephant,
-      { ...o, schema: P.PLAN_SCHEMA, maxQuestionRounds: 1 },
-      `${phase.id}:elephant`,
-    );
-  let r = await ask({ prompt, resume, interactive });
+  const key = `${phase.id}:elephant`;
+  const same = { schema: P.PLAN_SCHEMA, maxQuestionRounds: 1 };
+  const plan0 = resume && st.readArtifact(ctx.state, phase.output);
+  let r = await callOrAsk<PlanOutput>(
+    ctx,
+    phase.id,
+    phase.elephant,
+    { ...same, prompt, resume, interactive },
+    key,
+    // A new session knows nothing of the plan so far.
+    resume
+      ? `${firstPlanPrompt(ctx, phase)}\n\n# Current plan\n${plan0 ?? "(none)"}\n\n${prompt}`
+      : prompt,
+  );
   const problems = r.ok && r.output ? P.planFormatProblems(r.output.body) : [];
   if (problems.length && r.sessionId) {
     // Asked once: a plan in the wrong shape is still usable, so it never blocks the run.
     log(ctx, phase.id, `plan sent back for its format: ${problems.join("; ")}`);
-    // Only the text comes back: rewriting every task card too would cost far more.
-    const again = await call<{ summary: string; body: string }>(
-      ctx,
-      phase.id,
-      phase.elephant,
-      { prompt: P.planFormatPrompt(problems), resume: r.sessionId, schema: P.DOC_SCHEMA },
-      `${phase.id}:elephant`,
-    );
-    if (again.ok && again.output)
-      r = { ...r, output: { ...r.output, ...again.output } as PlanOutput };
+    // Only the text comes back: rewriting every task card too would cost far more. The answer format
+    // stays the plan's own, because a different one throws away the session's whole prompt cache.
+    const o = { ...same, prompt: P.planFormatPrompt(problems), resume: r.sessionId };
+    const again = await call<PlanOutput>(ctx, phase.id, phase.elephant, o, key);
+    if (again.ok && again.output) {
+      const { summary, body } = again.output;
+      r = { ...r, output: { ...r.output, summary, body } as PlanOutput };
+    }
   }
   if (!r.ok || !r.output)
     throw new Error(
@@ -617,7 +833,7 @@ async function egmPhase(ctx: Ctx, phase: EgmPhaseT, revise?: string): Promise<vo
     phase: phase.id,
     data: { type: "egm", round: 1, maxRounds: phase.maxRounds },
   });
-  const first = P.planPrompt(ctx.state, phase.inputs, ctx.wf.commands, ctx.wf.checks, phase.note);
+  const first = firstPlanPrompt(ctx, phase);
   let plan = revise
     ? await elephant(ctx, phase, resume ? revise : `${first}\n\n${revise}`, resume, true)
     : await elephant(ctx, phase, first, undefined, true);
@@ -761,30 +977,40 @@ async function install(ctx: Ctx, cwd: string, phase: string): Promise<void> {
   if (!cmd) return;
   const pinned = ctx.wf.commands.install === cmd;
   const r = await runCmd(cmd, cwd, pinned);
-  ctx.needsInstall ??= new Set();
+  ctx.needsInstall ??= new Map();
   if (r.code === 0) ctx.needsInstall.delete(cwd);
   else {
-    ctx.needsInstall.add(cwd);
+    ctx.needsInstall.set(cwd, r.out);
     logProblem(ctx, phase, `install failed (\`${cmd}\`):\n${truncateTail(r.out, 2000)}`);
   }
 }
 
-async function taskCheck(ctx: Ctx, task: Task, cwd: string, phase: string): Promise<string[]> {
+/** Why a task isn't done. `text` is what its agent reads; `out` is the complete output. */
+interface Failure {
+  kind: "agent" | "locked" | "install" | "check" | "missing" | "commit";
+  text: string;
+  out?: string;
+}
+
+async function taskCheck(ctx: Ctx, task: Task, cwd: string, phase: string): Promise<Failure[]> {
   if (ctx.needsInstall?.has(cwd)) await install(ctx, cwd, phase);
   if (!task.check) return [];
-  const r = await runCmd(task.check, cwd);
-  if (r.code === 127) {
-    // Command not found: the builder can't fix that, so ask now instead of spending retries on it.
-    logProblem(ctx, phase, `check for ${task.id} can't run (\`${task.check}\`): command not found`);
-    const skip = await confirm(
-      ctx,
-      phase,
-      `Task ${task.id}: its check \`${task.check}\` can't run (command not found):\n${truncateTail(r.out)}\nSkip the check and continue?`,
-    );
-    if (skip) return [];
-    throw new Paused(`task ${task.id}: check command not found`);
-  }
-  return r.code === 0 ? [] : [`check failed (\`${task.check}\`):\n${truncateTail(r.out)}`];
+  const { code, out } = await runCmd(task.check, cwd);
+  if (code === 0) return [];
+  const installOut = ctx.needsInstall?.get(cwd);
+  const text = `check failed (\`${task.check}\`):\n${truncateTail(out)}`;
+  return [
+    ...(installOut
+      ? [
+          {
+            kind: "install" as const,
+            text: `install failed:\n${truncateTail(installOut, 2000)}`,
+            out: installOut,
+          },
+        ]
+      : []),
+    { kind: code === 127 ? "missing" : "check", text, out }, // 127: command not found
+  ];
 }
 
 /** Commit everything. Returns git's message if it refuses, e.g. a pre-commit hook that found a lint error. */
@@ -795,6 +1021,8 @@ function tryCommit(cwd: string, message: string): string | undefined {
     return `git refused the commit:\n${truncateTail((e as Error).message)}`;
   }
 }
+
+const hookOutput = (refused: string) => refused.slice(refused.indexOf("\n") + 1);
 
 /** May this agent edit locked test paths? Its agent file's `canEditTests` wins; else the workflow's testBuilder. */
 const editsTests = (ctx: Ctx, phase: ImplementPhaseT, name: string) =>
@@ -810,49 +1038,46 @@ function inFiles(file: string, files: string[]): boolean {
   });
 }
 
-/**
- * Builders can't edit locked tests, so a wrong test would fail their check forever. If a failure names
- * test files, ask the user whether the test builder may look at them.
- * Returns those files on yes, [] on no, undefined if there was nothing to ask.
- */
+/** The locked tests a failure names. Builders can't edit them, so a wrong one would fail their check forever. */
 // ponytail: matched by file name, so same-named files elsewhere are offered too; the user sees the list
-async function offerTestFix(
-  ctx: Ctx,
-  phase: string,
-  cwd: string,
-  failure: string,
-): Promise<string[] | undefined> {
-  const files = git
+function lockedTestsIn(ctx: Ctx, cwd: string, failure: string): string[] {
+  return git
     .git(["ls-files", "--cached", "--others", "--exclude-standard"], cwd)
     .split("\n")
     .filter((f) => isLockedPath(f, ctx.wf.lockedPaths) && isLockedPath(f, DEFAULT_LOCKED_PATHS))
     .filter((f) => failure.includes(basename(f)));
-  if (!files.length) return undefined;
-  const ok = await confirm(
-    ctx,
-    phase,
-    `This still fails, and the output names tests that builders may not edit: ${files.join(", ")}.\n${truncateTail(failure, 1500)}\nLet the test builder check whether the test itself is wrong?`,
-  );
-  return ok ? files : [];
 }
 
-/** An agent says the check itself is wrong: show the user both commands and use the new one on yes. */
+const testsChoice = (ctx: Ctx, phase: ImplementPhaseT, tests: string[]) =>
+  tests.length
+    ? {
+        choices: [
+          {
+            action: "tests" as const,
+            label: `Let ${phase.testBuilder} check whether the test itself is wrong`,
+          },
+        ],
+        fixes: [
+          `The output names a test that builders may not edit (${tests.join(", ")}). If the test is wrong, choose [t]`,
+        ],
+      }
+    : { choices: [], fixes: [] };
+
+/** The corrected check an agent suggests, unless it is the same or blocked. */
 // ponytail: kept in memory only, so a resumed run asks again; save it to tasks.json if that annoys
-async function correctCheck(ctx: Ctx, phase: string, task: Task, text: string, failure: string) {
+function usableCheck(ctx: Ctx, phase: string, task: Task, text: string): string | undefined {
   const check = P.suggestedCheck(text);
-  if (!check || !task.check || check === task.check) return false;
+  if (!check || !task.check || check === task.check) return undefined;
   const hit = blockedCommand(check, blockedList());
-  if (hit) {
-    logProblem(ctx, phase, `${task.id}: suggested check not used, \`${hit}\` is blocked: ${check}`);
-    return false;
-  }
-  const ok = await confirm(
-    ctx,
-    phase,
-    `${task.agent} says the check for ${task.id} is wrong.\nNow: ${task.check}\nNew: ${check}\nIt fails with:\n${truncateTail(failure, 1200)}\nUse the new check?`,
-  );
-  if (ok) task.check = check;
-  return ok;
+  if (!hit) return check;
+  logProblem(ctx, phase, `${task.id}: suggested check not used, \`${hit}\` is blocked: ${check}`);
+  return undefined;
+}
+
+/** The tasks that depend directly on this one. */
+function neededBy(ctx: Ctx, id: string): string[] {
+  const tasks = JSON.parse(st.readArtifact(ctx.state, "tasks.json") ?? "[]") as Task[];
+  return tasks.filter((t) => t.deps?.includes(id)).map((t) => t.id);
 }
 
 async function runTask(
@@ -870,97 +1095,215 @@ async function runTask(
   const lockedPaths = isTest
     ? []
     : ctx.wf.lockedPaths.filter((rule) => !files.some((f) => isLockedPath(f, [rule])));
-  const card = P.taskCard(task, planSummary, ctx.state.commands, isTest);
+  delete ctx.state.build?.unfinished?.[task.id];
+  const card = () => {
+    const notes = ctx.state.build?.notes?.[task.id];
+    const text = P.taskCard(task, planSummary, ctx.state.commands, isTest);
+    return notes ? `${text}\n\n${P.userNote(notes)}` : text;
+  };
+  const key = `task:${task.id}`;
   emit(ctx, {
     type: "task",
     phase: phase.id,
     agent: task.agent,
     data: { taskId: task.id, status: "start", title: task.title },
   });
-  let res = await call(
-    ctx,
-    phase.id,
-    task.agent,
-    { prompt: card, cwd, lockedPaths },
-    `task:${task.id}`,
-  );
+  let res = await call(ctx, phase.id, task.agent, { prompt: card(), cwd, lockedPaths }, key);
+  let lockedBase = before; // locked files must stay as they are here
+  let left = phase.maxRetries;
+  let calls = 1; // since the user last wrote
+  let broken = 0; // agent errors in a row
   let stuck = false; // the last retry changed nothing
-  let offered = false;
-  let testFixes: string[] = []; // locked tests the user let the test builder correct
-  for (let attempt = 0; ; attempt++) {
-    const reasons: string[] = [];
-    if (!res.ok) reasons.push(`agent error: ${res.error ?? "unknown"}`);
+  let accepted: string | undefined; // why it stays unfinished
+  let testsAsked = false;
+  let refusedCheck: string | undefined;
+  let says = { agent: task.agent, text: res.text };
+  for (;;) {
+    const failures: Failure[] = [];
+    if (res.ok || RAN_OUT.test(res.error ?? "")) broken = 0;
+    if (!res.ok && !accepted)
+      failures.push({ kind: "agent", text: `agent error: ${res.error ?? "unknown"}` });
     if (!isTest) {
-      const reverted = revertLocked(ctx, cwd, before, [...files, ...testFixes]);
-      if (reverted.length)
-        reasons.push(
-          `You modified locked test files (now reverted): ${reverted.join(", ")}. Do not edit tests; if a test seems wrong, say so in your final text.`,
-        );
+      const reverted = revertLocked(ctx, cwd, lockedBase, files);
+      if (reverted.length && !accepted)
+        failures.push({
+          kind: "locked",
+          text: `You modified locked test files (now reverted): ${reverted.join(", ")}. Do not edit tests; if a test seems wrong, say so in your final text.`,
+        });
     }
-    reasons.push(...(await taskCheck(ctx, task, cwd, phase.id)));
-    const refused = reasons.length ? undefined : tryCommit(cwd, message);
-    if (refused) reasons.push(refused);
-    if (!reasons.length) break;
-    const reason = reasons.join("\n\n");
-    if (res.ok && (await correctCheck(ctx, phase.id, task, res.text, reason))) {
-      attempt--; // not the builder's mistake
-      continue;
-    }
-    const giveUp = stuck || attempt >= phase.maxRetries;
-    if (giveUp && !isTest && !offered) {
-      offered = true;
-      testFixes = (await offerTestFix(ctx, phase.id, cwd, reason)) ?? [];
-      if (testFixes.length) {
+    if (!accepted) failures.push(...(await taskCheck(ctx, task, cwd, phase.id)));
+    const refused = failures.length ? undefined : tryCommit(cwd, message);
+    if (refused) failures.push({ kind: "commit", text: refused, out: hookOutput(refused) });
+    if (!failures.length) break;
+
+    const has = (kind: Failure["kind"]) => failures.some((f) => f.kind === kind);
+    const reason = failures.map((f) => f.text).join("\n\n");
+    const fixable = res.ok && (has("check") || has("missing"));
+    const check = fixable ? usableCheck(ctx, phase.id, task, res.text) : undefined;
+    const newCheck = check !== refusedCheck ? check : undefined;
+    const outOfTries = stuck || left <= 0 || has("missing");
+    let note = "";
+    if (outOfTries || newCheck) {
+      const tests = isTest || testsAsked || !outOfTries ? [] : lockedTestsIn(ctx, cwd, reason);
+      const empty = !git.changedFiles(cwd, before).length;
+      const state = has("commit")
+        ? "can't be committed: git refused it"
+        : empty
+          ? "wrote no files"
+          : has("missing")
+            ? "can't be checked: a command was not found"
+            : has("agent")
+              ? "stopped before it finished"
+              : "still fails its check";
+      const cause = failures.flatMap((f) =>
+        f.kind === "agent"
+          ? [`${task.agent} ${sentence(agentError(res.error, ctx.agents.get(task.agent)))}`]
+          : f.kind === "locked"
+            ? [f.text.split(". ")[0]]
+            : [
+                ...(f.kind === "install" ? ["The install command failed first:"] : []),
+                ...keyLines(f.out ?? ""),
+              ],
+      );
+      const needs = neededBy(ctx, task.id);
+      const without = `continue ${empty ? "without" : "with"} ${task.id}${empty ? "" : " as it is"}${needs.length ? ` (${needs.join(", ")} ${needs.length > 1 ? "need" : "needs"} it)` : ""}`;
+      const missingDeps = (task.deps ?? []).filter((d) => ctx.state.build?.unfinished?.[d]);
+      const t = testsChoice(ctx, phase, tests);
+      const max = phase.maxRetries;
+      const again = !outOfTries
+        ? `Keep the check and let ${task.agent} go on trying`
+        : has("agent")
+          ? `Let ${task.agent} try again`
+          : has("missing")
+            ? "Run the check again"
+            : `Check again, then up to ${Math.max(1, max)} more ${max > 1 ? "tries" : "try"}`;
+      const shown = git.snapshot(cwd);
+      const a = await askProblem(ctx, phase.id, {
+        what: `Task ${task.id} ${state}`,
+        cause,
+        where: `${phase.id} · ${task.id} ${task.title} · ${task.agent}`,
+        command: has("check") || has("missing") ? task.check : undefined,
+        tried: `${tries(calls)}${stuck ? "; the last one changed nothing" : ""}`,
+        says,
+        fixes: [
+          ...missingDeps.map((d) => `${d}, which this task needs, was left unfinished`),
+          ...suggests(says.agent, says.text),
+          ...(newCheck ? [`${task.agent} says the check is wrong. [c] uses: ${newCheck}`] : []),
+          ...t.fixes,
+          ...(has("agent") ? agentFixes(ctx, task.agent, res.error) : []),
+          ...(has("install")
+            ? [`Fix the install command first: ${ctx.state.commands.install}`]
+            : []),
+          ...(has("missing")
+            ? ["Install the missing tool, then choose [r]; or tell the agent which command to use"]
+            : []),
+          ...(stuck
+            ? ["Its last try changed nothing, so a message helps more than another try"]
+            : []),
+          ...(has("commit")
+            ? ["This can't be accepted: the factory never skips your git hooks"]
+            : []),
+          byHand(ctx, cwd),
+        ],
+        choices: [
+          writeTo(task.agent, max),
+          { action: "retry", label: again },
+          ...t.choices,
+          ...(newCheck
+            ? [
+                {
+                  action: "check" as const,
+                  label: "Use the corrected check",
+                  confirm: `Now: ${task.check}\nNew: ${newCheck}`,
+                },
+              ]
+            : []),
+          ...(has("commit")
+            ? []
+            : [
+                accept(
+                  without,
+                  task.id,
+                  empty && needs.length ? `${needs.join(", ")} will probably fail too.` : "",
+                ),
+              ]),
+        ],
+        no: outOfTries ? "pause" : "retry",
+        pause: `${task.id} starts over on resume`,
+        output: failures.map((f) => f.out ?? f.text).join("\n\n"),
+      });
+      if (a.action === "accept") {
+        accepted = `${state}${empty || !cause.length ? "" : `: ${cause[0].trim()}`}`;
+        stuck = false;
+        continue; // it still has to be committed
+      }
+      if (a.action === "check") {
+        task.check = newCheck;
+        stuck = false;
+        continue;
+      }
+      if (a.action === "tests") {
         logProblem(ctx, phase.id, `${task.id}: sent to ${phase.testBuilder}:\n${reason}`);
-        const prompt = P.testFixPrompt(testFixes, truncateTail(reason));
-        await call(ctx, phase.id, phase.testBuilder, { prompt, cwd, lockedPaths: [] });
+        const prompt = P.testFixPrompt(tests, truncateTail(reason));
+        const r = await call(ctx, phase.id, phase.testBuilder, { prompt, cwd, lockedPaths: [] });
+        says = { agent: phase.testBuilder, text: r.text };
+        // From here on, these tests are locked as the test builder left them.
+        revertLocked(ctx, cwd, lockedBase, [...files, ...tests]);
+        lockedBase = git.snapshot(cwd);
+        testsAsked = true;
         stuck = false;
         continue; // check again
       }
+      if (a.action === "message" && a.message) {
+        const b = ctx.state.build;
+        if (b) {
+          const all = [b.notes?.[task.id], a.message].filter(Boolean).join("\n\n");
+          b.notes = { ...b.notes, [task.id]: all };
+          save(ctx);
+        }
+        note = `\n\n${P.userNote(a.message)}`;
+        left = max + 1; // the try that carries the message is not one of the retries
+        calls = 0;
+        accepted = undefined;
+        testsAsked = false;
+        refusedCheck = undefined;
+      } else {
+        refusedCheck = newCheck ?? refusedCheck;
+        if (outOfTries) {
+          left = Math.max(1, max);
+          testsAsked = false;
+          stuck = false;
+          lockedBase = git.snapshot(cwd); // what the user changed by hand, tests included, stays
+          const edited = git.snapshot(cwd) !== shown;
+          if (edited) res = { ...res, ok: true };
+          if (res.ok || accepted) continue; // check first: they may have fixed it themselves
+        }
+      }
     }
-    if (giveUp) {
-      emit(ctx, {
-        type: "task",
-        phase: phase.id,
-        agent: task.agent,
-        data: { taskId: task.id, status: "failed", reason },
-      });
-      const first = reasons[0].split("\n")[0];
-      // Work that git refuses can't be kept: the next task would inherit it, or its worktree is deleted.
-      const keep =
-        !refused &&
-        (await confirm(
-          ctx,
-          phase.id,
-          `Task ${task.id} still fails${stuck ? ", and its builder changed nothing in the last try" : ` after ${phase.maxRetries} retries`}:\n${truncateTail(reason, 1200)}\n${task.agent} says: ${truncateTail(res.text, 600)}\nKeep its changes and continue?`,
-        ));
-      if (!keep) throw new Paused(`task ${task.id} failed: ${refused ?? first}`);
-      const refusedLate = tryCommit(cwd, message);
-      if (refusedLate) throw new Paused(`task ${task.id}: ${refusedLate}`);
-      break;
-    }
+    left--;
+    calls++;
+    if (!res.ok && !RAN_OUT.test(res.error ?? "")) broken++;
     emit(ctx, {
       type: "task",
       phase: phase.id,
       agent: task.agent,
-      data: { taskId: task.id, status: "retry", attempt: attempt + 1, reason },
+      data: { taskId: task.id, status: "retry", attempt: Math.max(1, calls - 1), reason },
     });
-    const retry = P.retryPrompt(truncateTail(reason), isTest, task.id);
+    const retry = P.retryPrompt(truncateTail(reason), isTest, task.id) + note;
+    // A session that failed twice in a row is probably the problem itself.
+    const session = broken < 2 ? res.sessionId : undefined;
     const tree = git.snapshot(cwd);
     res = await call(
       ctx,
       phase.id,
       task.agent,
-      {
-        prompt: res.sessionId ? retry : `${card}\n\n${retry}`,
-        resume: res.sessionId,
-        cwd,
-        lockedPaths,
-      },
-      `task:${task.id}`,
+      { prompt: session ? retry : `${card()}\n\n${retry}`, resume: session, cwd, lockedPaths },
+      key,
     );
+    says = { agent: task.agent, text: res.text };
     stuck = res.ok && !refused && git.snapshot(cwd) === tree;
   }
+  if (accepted) leaveFailing(ctx, task.id, accepted);
   // Warn (don't block) when a builder edits files its task didn't list: often fine (an import), worth a look.
   const outside = git.changedFiles(cwd, before).filter((f) => !inFiles(f, files));
   if (outside.length && ctx.state.build) {
@@ -975,7 +1318,9 @@ async function runTask(
     type: "task",
     phase: phase.id,
     agent: task.agent,
-    data: { taskId: task.id, status: "done" },
+    data: accepted
+      ? { taskId: task.id, status: "failed", reason: `left as it is: ${accepted}` }
+      : { taskId: task.id, status: "done" },
   });
 }
 
@@ -1005,10 +1350,27 @@ async function runWave(
   }
   try {
     const settled = await Promise.allSettled(
-      extra.map((w) => runTask(ctx, phase, w.t, w.path, planSummary)),
+      extra.map((w) =>
+        runTask(ctx, phase, w.t, w.path, planSummary).catch((e) => {
+          log(ctx, phase.id, `${w.t.id} stopped; the run pauses once the tasks beside it finish`);
+          throw e;
+        }),
+      ),
     );
     const failed = settled.find((s) => s.status === "rejected");
-    if (failed) throw (failed as PromiseRejectedResult).reason;
+    if (failed) {
+      // Keep what the others finished, so a resume doesn't pay for them again.
+      const kept = extra.filter(
+        (w, i) => settled[i].status === "fulfilled" && git.mergeBranch(state.worktree, w.branch),
+      );
+      for (const w of kept) delete state.sessions[`task:${w.t.id}`];
+      if (state.build) {
+        state.build.finished = [...(state.build.finished ?? []), ...kept.map((w) => w.t.id)];
+        state.build.lastTaskCommit = git.head(state.worktree);
+      }
+      save(ctx);
+      throw (failed as PromiseRejectedResult).reason;
+    }
     for (const w of extra) {
       if (!git.mergeBranch(state.worktree, w.branch)) {
         log(ctx, phase.id, `merge conflict for task ${w.t.id}; re-running it sequentially`);
@@ -1064,39 +1426,96 @@ async function fix(
   agent: string,
   prompt: string,
   message: string,
-  sessionKey?: string, // e.g. task:T3 → resume the session that built the code
-): Promise<string> {
-  const wt = ctx.state.worktree;
-  const before = git.head(wt);
-  const unlocked = editsTests(ctx, phase, agent);
-  const o = { prompt, lockedPaths: unlocked ? [] : ctx.wf.lockedPaths };
-  const resume = sessionKey ? ctx.state.sessions[sessionKey] : undefined;
-  let res = await call(ctx, phase.id, agent, { ...o, resume }, sessionKey);
+  o: { sessionKey?: string; resume?: string } = {}, // e.g. task:T3 → resume the session that built the code
+): Promise<AgentResult> {
+  const before = git.head(ctx.state.worktree);
+  const lockedPaths = editsTests(ctx, phase, agent) ? [] : ctx.wf.lockedPaths;
+  const resume = o.resume ?? (o.sessionKey ? ctx.state.sessions[o.sessionKey] : undefined);
+  let res = await call(ctx, phase.id, agent, { prompt, lockedPaths, resume }, o.sessionKey);
   // ponytail: any failure of a resumed call retries fresh (covers sessions from parallel worktrees, which can't resume here)
   if (!res.ok && resume) {
     log(
       ctx,
       phase.id,
-      `could not resume ${sessionKey} (${res.error ?? "error"}); fixing in a fresh session`,
+      `could not resume ${o.sessionKey ?? agent} (${res.error ?? "error"}); fixing in a fresh session`,
     );
-    res = await call(ctx, phase.id, agent, o, sessionKey);
+    res = await call(ctx, phase.id, agent, { prompt, lockedPaths }, o.sessionKey);
   }
-  for (let attempt = 0; ; attempt++) {
+  return commitFix(ctx, phase, agent, message, before, res, o.sessionKey);
+}
+
+/** Commit what is in the worktree; the agent, and then the user, deal with a refusal. */
+async function commitFix(
+  ctx: Ctx,
+  phase: ImplementPhaseT,
+  agent: string,
+  message: string,
+  before: string, // locked files must stay as they are here
+  res: AgentResult = { ok: true, text: "", costUsd: 0 },
+  sessionKey?: string,
+): Promise<AgentResult> {
+  const wt = ctx.state.worktree;
+  const unlocked = editsTests(ctx, phase, agent);
+  let lockedBase = before;
+  for (let left = phase.maxRetries, calls = 0; ; left--) {
     if (!unlocked) {
-      const reverted = revertLocked(ctx, wt, before, []);
+      const reverted = revertLocked(ctx, wt, lockedBase, []);
       if (reverted.length)
         log(ctx, phase.id, `reverted fixer changes to locked files: ${reverted.join(", ")}`);
     }
     const refused = tryCommit(wt, message);
     if (!refused) break;
     logProblem(ctx, phase.id, `${message}: ${refused}`);
-    if (attempt >= phase.maxRetries) throw new Paused(`${message}: ${refused}`);
-    const retry = { ...o, prompt: P.retryPrompt(refused, unlocked), resume: res.sessionId };
-    res = await call(ctx, phase.id, agent, retry, sessionKey);
+    let note = "";
+    if (left <= 0) {
+      const a = await askProblem(ctx, phase.id, {
+        what: "Git refused to commit a fix",
+        cause: keyLines(hookOutput(refused)),
+        where: `${phase.id} · ${message} · ${agent}`,
+        tried: tries(calls + 1),
+        says: { agent, text: res.text },
+        fixes: [
+          ...suggests(agent, res.text),
+          "This can't be accepted: the factory never skips your git hooks",
+          byHand(ctx, wt),
+        ],
+        choices: [
+          writeTo(agent, phase.maxRetries),
+          { action: "retry", label: "Commit again, then let the agent try" },
+        ],
+        pause: "this fix is discarded and made again on resume",
+        output: refused,
+      });
+      if (a.action === "retry") {
+        left = Math.max(1, phase.maxRetries) + 1;
+        lockedBase = git.snapshot(wt);
+        continue;
+      }
+      note = `\n\n${P.userNote(a.message ?? "")}`;
+      left = phase.maxRetries + 1;
+      calls = 0;
+    }
+    calls++;
+    const prompt = P.retryPrompt(refused, unlocked) + note;
+    const lockedPaths = unlocked ? [] : ctx.wf.lockedPaths;
+    res = await call(
+      ctx,
+      phase.id,
+      agent,
+      { prompt, lockedPaths, resume: res.sessionId },
+      sessionKey,
+    );
   }
   if (ctx.state.build) ctx.state.build.lastTaskCommit = git.head(wt);
   save(ctx);
-  return res.text; // what the agent said it did
+  return res;
+}
+
+/** Keep what the user changed by hand, tests included. */
+async function commitByHand(ctx: Ctx, phase: ImplementPhaseT, what: string): Promise<void> {
+  const wt = ctx.state.worktree;
+  if (!git.isDirty(wt)) return;
+  await commitFix(ctx, phase, phase.fixer, `factory: your fix for ${what}`, git.snapshot(wt));
 }
 
 /**
@@ -1109,31 +1528,65 @@ async function checkTestTypes(ctx: Ctx, phase: ImplementPhaseT, tasks: Task[]): 
     const cmd = t.typeCheck;
     if (!cmd) continue;
     if (ctx.needsInstall?.has(wt)) await install(ctx, wt, phase.id);
+    const what = `types of ${t.id}'s tests`;
     let r = await runCmd(cmd, wt);
-    for (const first of [true, false]) {
-      if (r.code === 0) break;
-      const agent = first
+    let note = "";
+    let says = { agent: phase.testBuilder, text: "" };
+    for (let step = 0; r.code !== 0; ) {
+      const out = truncateTail(r.out);
+      if (step === 2) {
+        const a = await askProblem(ctx, phase.id, {
+          what: `The ${what} still fail`,
+          cause: keyLines(r.out),
+          where: `${phase.id} · ${t.id} ${t.title} · ${says.agent}`,
+          command: cmd,
+          tried: `${phase.testBuilder} looked at the tests, then ${says.agent} at the code`,
+          says,
+          fixes: [
+            ...(ctx.state.build?.unfinished?.[t.id] ? [`${t.id} itself was left unfinished`] : []),
+            ...suggests(says.agent, says.text),
+            byHand(ctx, wt),
+          ],
+          choices: [
+            {
+              action: "message",
+              label: `Write a message to ${phase.testBuilder}; both agents then try again`,
+            },
+            { action: "retry", label: "Check again, then let both agents try again" },
+            accept("continue with these type errors", `the ${what}`),
+          ],
+          pause: "the finished tasks are kept",
+          output: r.out,
+        });
+        if (a.action === "accept") {
+          leaveFailing(ctx, what, keyLines(r.out, 1)[0]?.trim() ?? "failed");
+          break;
+        }
+        step = 0;
+        note = a.message ? `\n\n${P.userNote(a.message)}` : note;
+        if (a.action === "retry") {
+          await commitByHand(ctx, phase, what);
+          r = await runCmd(cmd, wt);
+          continue;
+        }
+      }
+      const agent = !step
         ? phase.testBuilder
         : builderFor(r.out, git.changedFiles(wt, ctx.state.baseRef), tasks, phase);
-      const out = truncateTail(r.out);
-      logProblem(
-        ctx,
-        phase.id,
-        `types of ${t.id}'s tests fail (\`${cmd}\`), sent to ${agent}:\n${out}`,
-      );
+      logProblem(ctx, phase.id, `${what} fail (\`${cmd}\`), sent to ${agent}:\n${out}`);
       safePoint(ctx);
-      const prompt = first
+      const prompt = !step
         ? P.typeFixPrompt(t.files, cmd, out)
         : P.commandFixPrompt("type check", cmd, out);
-      await fix(ctx, phase, agent, prompt, `factory: fix types for ${t.id} (${agent})`);
+      const message = `factory: fix types for ${t.id} (${agent})`;
+      const res = await fix(ctx, phase, agent, prompt + note, message);
+      says = { agent, text: res.text };
+      step++;
       r = await runCmd(cmd, wt);
     }
-    if (r.code === 0) {
-      log(ctx, phase.id, `types of ${t.id}'s tests pass`);
-      continue;
-    }
-    const msg = `The types of ${t.id}'s tests still fail (\`${cmd}\`):\n${truncateTail(r.out, 1200)}\nContinue anyway?`;
-    if (!(await confirm(ctx, phase.id, msg))) throw new Paused(`types of ${t.id}'s tests fail`);
+    if (r.code !== 0) continue;
+    delete ctx.state.build?.unfinished?.[what];
+    log(ctx, phase.id, `${what} pass`);
   }
 }
 
@@ -1143,43 +1596,112 @@ async function finalCommands(ctx: Ctx, phase: ImplementPhaseT, tasks: Task[]): P
   const passed: string[] = [];
   // e.g. a new project whose tasks had no checks: deps were never installed
   if (ctx.needsInstall?.has(wt)) await install(ctx, wt, phase.id);
-  const b = ctx.state.build;
-  ctx.acceptedFailures ??= new Set();
+  ctx.accepted ??= new Map();
   for (const name of ["build", "lint", "test"] as const) {
     const cmd = ctx.state.commands[name];
     if (!cmd) continue;
     let r = await runCmd(cmd, wt);
-    if (name === "test" && r.code !== 0 && b?.baselineTestsPass === false) {
+    if (name === "test" && r.code !== 0 && ctx.state.build?.baselineTestsPass === false) {
       // ponytail: baseline already red, so regressions can't be told apart from old failures; per-test diffing would fix that
       log(ctx, phase.id, "tests fail, but the baseline was already failing — not auto-fixing");
+      leaveFailing(ctx, "final test", "failed before the run too, so it was not fixed");
       continue;
     }
-    let offered = false;
-    for (let fixes = 0; r.code !== 0; ) {
+    const max = phase.maxRetries;
+    let left = max;
+    let calls = 0; // since the user last wrote
+    let testsAsked = false;
+    let notes = "";
+    let says: { agent: string; text: string } | undefined;
+    let session: string | undefined; // of the agent that last tried, for the user's message
+    while (r.code !== 0) {
       logProblem(ctx, phase.id, `final ${name} fail (\`${cmd}\`):\n${truncateTail(r.out)}`);
-      // ponytail: accepting a failure covers any later failure of that command in this session
-      if (ctx.acceptedFailures.has(name)) break;
+      const known = ctx.accepted.get(name);
+      if (known && failureKey(r.out).every((l) => known.has(l))) break; // accepted before, and nothing new
       safePoint(ctx);
+      const owner = builderFor(r.out, git.changedFiles(wt, ctx.state.baseRef), tasks, phase);
       // Before the fixer: it can't edit tests, so for a wrong test it could only work around the rule.
-      const tests = offered ? undefined : await offerTestFix(ctx, phase.id, wt, r.out);
-      if (tests) offered = true;
-      if (tests?.length) {
-        const prompt = P.testFixPrompt(tests, truncateTail(r.out));
-        await fix(ctx, phase, phase.testBuilder, prompt, `factory: fix tests for ${name}`);
-      } else if (fixes < phase.maxRetries) {
-        fixes++;
-        const prompt = P.commandFixPrompt(name, cmd, truncateTail(r.out));
-        const agent = builderFor(r.out, git.changedFiles(wt, ctx.state.baseRef), tasks, phase);
-        await fix(ctx, phase, agent, prompt, `factory: fix ${name} (attempt ${fixes})`);
-      } else {
-        const msg = `${name} still fails after ${phase.maxRetries} fix attempts. Continue anyway?`;
-        if (!(await confirm(ctx, phase.id, msg))) throw new Paused(`final ${name} failing`);
-        ctx.acceptedFailures.add(name);
-        break;
+      const tests = testsAsked ? [] : lockedTestsIn(ctx, wt, r.out);
+      let resume: string | undefined;
+      let agent = owner;
+      if (tests.length || left <= 0) {
+        const last = says && says.agent !== phase.testBuilder ? says.agent : owner;
+        const early = left > 0;
+        const t = testsChoice(ctx, phase, tests);
+        const a = await askProblem(ctx, phase.id, {
+          what: `The final ${name} command ${early ? "fails" : "still fails"}`,
+          cause: keyLines(r.out),
+          where: `${phase.id} · final ${name} · ${last}`,
+          command: cmd,
+          tried: calls ? tries(calls) : undefined,
+          says,
+          fixes: [
+            ...(says ? suggests(says.agent, says.text) : []),
+            ...t.fixes,
+            ...Object.entries(ctx.state.build?.unfinished ?? {})
+              .filter(([id]) => id !== `final ${name}`)
+              .map(([id, why]) => `Left unfinished earlier, and maybe the reason: ${id} (${why})`),
+            byHand(ctx, wt),
+          ],
+          choices: [
+            writeTo(last, max),
+            {
+              action: "retry",
+              label: early
+                ? `Let ${last} fix the code (up to ${left} ${left > 1 ? "tries" : "try"})`
+                : `Run it again, then up to ${Math.max(1, max)} more ${max > 1 ? "tries" : "try"}`,
+            },
+            ...t.choices,
+            accept(`continue with ${name} failing`, `the final ${name}`),
+          ],
+          no: early ? "retry" : "pause",
+          pause: "the finished tasks are kept",
+          output: r.out,
+        });
+        if (tests.length) testsAsked = true;
+        if (a.action === "accept") {
+          ctx.accepted.set(name, new Set([...(known ?? []), ...failureKey(r.out)]));
+          leaveFailing(ctx, `final ${name}`, keyLines(r.out, 1)[0]?.trim() || "failed");
+          break;
+        }
+        if (a.action === "tests") {
+          const prompt = P.testFixPrompt(tests, truncateTail(r.out));
+          const message = `factory: fix tests for ${name}`;
+          const res = await fix(ctx, phase, phase.testBuilder, prompt, message);
+          says = { agent: phase.testBuilder, text: res.text };
+          r = await runCmd(cmd, wt);
+          continue;
+        }
+        if (a.action === "message") {
+          notes += `\n\n${P.userNote(a.message ?? "")}`;
+          left = max + 1; // the try that carries the message is not one of the retries
+          calls = 0;
+          testsAsked = false;
+          agent = last;
+          resume = session;
+        } else if (!early || git.isDirty(wt)) {
+          // Run it first: the user may have fixed it, or installed what was missing.
+          if (!early) {
+            left = Math.max(1, max);
+            testsAsked = false;
+          }
+          await commitByHand(ctx, phase, `the final ${name}`);
+          r = await runCmd(cmd, wt);
+          if (r.code === 0) break;
+          if (!early) continue;
+        }
       }
+      left--;
+      calls++;
+      const prompt = P.commandFixPrompt(name, cmd, truncateTail(r.out)) + notes;
+      const message = `factory: fix ${name} (attempt ${calls})`;
+      const res = await fix(ctx, phase, agent, prompt, message, { resume });
+      says = { agent, text: res.text };
+      session = res.sessionId;
       r = await runCmd(cmd, wt);
     }
     if (r.code === 0) {
+      delete ctx.state.build?.unfinished?.[`final ${name}`];
       log(ctx, phase.id, `final ${name} pass`);
       passed.push(`- ${name}: \`${cmd}\``);
     }
@@ -1208,8 +1730,8 @@ async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
   const emptyBase = !git.git(["ls-tree", "--name-only", state.baseRef], wt);
   // A new project has nothing to install until the scaffold task adds a manifest: install before the next check instead.
   if (emptyBase) {
-    ctx.needsInstall ??= new Set();
-    ctx.needsInstall.add(wt);
+    ctx.needsInstall ??= new Map();
+    ctx.needsInstall.set(wt, "");
   } else await install(ctx, wt, phase.id);
 
   const testCmd = state.commands.test;
@@ -1232,8 +1754,9 @@ async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
     const wave = phase.parallel
       ? nextWave(tasks, b.taskIndex, ctx.wf.maxParallel)
       : [tasks[b.taskIndex]];
-    if (wave.length > 1) await runWave(ctx, phase, wave, planSummary);
-    else await runTask(ctx, phase, wave[0], wt, planSummary);
+    const left = wave.filter((t) => !b.finished?.includes(t.id));
+    if (left.length > 1) await runWave(ctx, phase, left, planSummary);
+    else if (left.length) await runTask(ctx, phase, left[0], wt, planSummary);
     b.lastTaskCommit = git.head(wt);
     b.taskIndex += wave.length;
     save(ctx);
@@ -1243,22 +1766,19 @@ async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
   let passed = await finalCommands(ctx, phase, tasks);
 
   if (!phase.reviewers.length) return;
-  for (let round = 0; ; round++) {
+  const max = phase.maxRetries;
+  for (let round = 1, left = max; ; round++) {
     safePoint(ctx);
     let d = git.diff(wt, state.baseRef);
     if (d.length > 150_000)
       d = `${d.slice(0, 150_000)}\n…[diff truncated at 150k chars; inspect the worktree for the rest]`;
     const prompt = P.codeReviewPrompt(state, d, ctx.wf.checks, passed);
-    const { blocking, all } = await review(ctx, phase.id, phase.reviewers, prompt);
+    delete b.unfinished?.["code review"]; // each review covers the whole change
+    const { blocking, all } = await review(ctx, phase.id, phase.reviewers, prompt, true);
     // Each review covers the whole change, so the last one says what is still open.
     state.openFindings = all.map(findingLine);
     save(ctx);
     if (!blocking.length) return;
-    if (round >= phase.maxRetries) {
-      const msg = `Code review still has ${blocking.length} blocking finding(s) after ${phase.maxRetries} fix rounds:\n${blocking.map(findingLine).join("\n")}\nContinue anyway?`;
-      if (await confirm(ctx, phase.id, msg)) return;
-      throw new Paused("blocking review findings");
-    }
     // Route each finding to the task that owns its file: that task's builder fixes it, resuming the
     // session that wrote the code. Findings no task owns go to the default fixer in a fresh session.
     const groups = new Map<Task | undefined, Blocking[]>();
@@ -1266,25 +1786,68 @@ async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
       const task = ownerOf(f.file, tasks);
       groups.set(task, [...(groups.get(task) ?? []), f]);
     }
+    const builders = [...new Set([...groups.keys()].map((t) => t?.agent ?? phase.fixer))];
     const before = git.head(wt);
-    const replies: string[] = [];
-    for (const [task, findings] of groups) {
-      safePoint(ctx);
-      const agent = task?.agent ?? phase.fixer;
-      const reply = await fix(
-        ctx,
-        phase,
-        agent,
-        P.reviewFixPrompt(findings),
-        `factory: address review findings (round ${round + 1}, ${task ? `${task.id} ` : ""}${agent})`,
-        task && `task:${task.id}`,
-      );
-      replies.push(`${agent}: ${truncateTail(reply, 1000)}`);
-    }
-    if (git.head(wt) === before) {
-      const msg = `The builders changed nothing for ${blocking.length} blocking finding(s):\n${blocking.map(findingLine).join("\n")}\nThey said:\n${replies.join("\n")}\nContinue anyway?`;
-      if (await confirm(ctx, phase.id, msg)) return;
-      throw new Paused("blocking review findings");
+    let replies: { agent: string; text: string }[] = [];
+    // Until the code changes: another review of the same code would only cost money.
+    for (let unchanged = false; git.head(wt) === before; unchanged = true) {
+      let note = "";
+      if (left <= 0 || unchanged) {
+        const n = `${blocking.length} blocking ${blocking.length > 1 ? "findings" : "finding"}`;
+        const a = await askProblem(ctx, phase.id, {
+          what: `Code review still has ${n}`,
+          cause: blocking.map(findingLine),
+          where: `${phase.id} · code review · ${builders.join(", ")}`,
+          tried: unchanged
+            ? "the builders changed nothing for them"
+            : `${round - 1} ${round > 2 ? "rounds" : "round"} of fixes`,
+          says: replies.length
+            ? {
+                agent: builders.join(", "),
+                text: replies
+                  .map((r) => (replies.length > 1 ? `${r.agent}: ` : "") + r.text)
+                  .join("\n\n"),
+              }
+            : undefined,
+          fixes: [
+            ...blocking.flatMap((f) => (f.fix ? [`${f.agent} suggests: ${f.fix}`] : [])),
+            ...replies.flatMap((r) => suggests(r.agent, r.text)),
+            ...(unchanged ? ["If the builders are right that a finding is wrong, accept it"] : []),
+            byHand(ctx, wt),
+          ],
+          choices: [
+            writeTo(builders.join(" and "), max),
+            { action: "retry", label: "Send the findings to the builders again" },
+            accept("continue with these findings open", "the code review"),
+          ],
+          pause: "the finished tasks are kept; the review runs again",
+        });
+        if (a.action === "accept") {
+          leaveFailing(ctx, "code review", `${n} accepted`);
+          return;
+        }
+        if (a.message) note = `\n\n${P.userNote(a.message)}`;
+        left = a.message ? max + 1 : Math.max(1, max);
+        await commitByHand(ctx, phase, "the code review");
+        if (a.action === "retry" && git.head(wt) !== before) break; // fixed by hand: review that
+      }
+      left--;
+      replies = [];
+      for (const [task, findings] of groups) {
+        safePoint(ctx);
+        const agent = task?.agent ?? phase.fixer;
+        const start = git.head(wt);
+        const res = await fix(
+          ctx,
+          phase,
+          agent,
+          P.reviewFixPrompt(findings) + note,
+          `factory: address review findings (round ${round}, ${task ? `${task.id} ` : ""}${agent})`,
+          { sessionKey: task && `task:${task.id}` },
+        );
+        if (task && git.head(wt) !== start) delete b.unfinished?.[task.id];
+        replies.push({ agent, text: res.text });
+      }
     }
     passed = await finalCommands(ctx, phase, tasks); // a fix can break what passed before
   }

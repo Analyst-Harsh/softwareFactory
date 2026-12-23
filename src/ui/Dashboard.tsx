@@ -114,7 +114,7 @@ export function Dashboard({ state, columns, rows, keysActive, onPause, children 
   // Log text wraps, so it is never cut off. The whole view must stay shorter than the window, or Ink redraws badly.
   const nameWidth = Math.max(0, ...state.log.map((l) => l.agent?.length ?? 0));
   const labelWidth = Math.max(6, ...state.log.map((l) => l.label.length));
-  const textWidth = Math.max(20, columns - 4 - 8 - nameWidth - labelWidth - 3);
+  const textWidth = Math.max(20, columns - 4 - 8 - nameWidth - labelWidth - 5);
   const banner = columns >= 90 && rows >= 40;
   const phaseLines = Math.ceil(
     state.phases.reduce((n, p) => n + p.id.length + 10, 0) / Math.max(1, columns - 24),
@@ -170,7 +170,10 @@ export function Dashboard({ state, columns, rows, keysActive, onPause, children 
               </Text>
             </Box>
             <Box width={textWidth}>
-              <Text color={theme.muted}>{l.text}</Text>
+              <Text color={l.isError ? theme.error : theme.muted}>
+                {l.isError ? `${sym.failed} ` : ""}
+                {l.text}
+              </Text>
             </Box>
           </Box>
         ))}

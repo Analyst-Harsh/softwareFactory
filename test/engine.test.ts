@@ -1,10 +1,19 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentResult, RunAgent, RunAgentOptions } from "../src/agent.js";
 import { builderFor, ownerOf, resumeRun, startRun, topoSort } from "../src/engine.js";
+import { problemText } from "../src/problem.js";
 import { PLAN_SECTIONS } from "../src/prompts.js";
 import { loadState, readArtifact, saveState } from "../src/state.js";
 import type {
@@ -13,6 +22,9 @@ import type {
   GateRequest,
   HumanIO,
   PlanOutput,
+  Problem,
+  ProblemAction,
+  ProblemAnswer,
   Task,
   Verdict,
 } from "../src/types.js";
@@ -214,6 +226,12 @@ function fakeIO(
       return decisions.shift() ?? { action: "approve" };
     },
     confirm: async () => opts.confirm ?? true,
+    // Like the answers file: yes takes what is offered, no means p.no.
+    problem: async (p) => {
+      if (!(await io.confirm(problemText(p)))) return { action: p.no };
+      const has = (a: string) => p.choices.some((c) => c.action === a);
+      return { action: (["check", "tests", "accept"] as const).find(has) ?? "pause" };
+    },
     notify: () => {},
     pauseRequested: () => opts.pause?.() ?? false,
     close: () => {},
@@ -226,6 +244,20 @@ const finding = (issue: string): Verdict => ({
   findings: [{ severity: "P1", issue, file: "plan.md" }],
 });
 
+const withChecks = (checks: Record<string, string>): Task[] =>
+  TASKS.map((t) => (checks[t.id] ? { ...t, check: checks[t.id] } : t));
+const plannerOf =
+  (tasks: Task[]): Handler =>
+  () => ({
+    output: { summary: "s", body: "B", tasks, declined: [] },
+  });
+const setConfig = (repo: string, yaml: string) => {
+  write(repo, ".factory/config.yaml", yaml);
+  sh(repo, "add", "-A");
+  sh(repo, "commit", "-q", "-m", "config");
+};
+const eventsOf = (repo: string, id: string) =>
+  readFileSync(join(repo, ".factory", "runs", id, "events.jsonl"), "utf8");
 describe("engine", () => {
   it("runs the full feature workflow on factory/<id>", async () => {
     const repo = makeRepo();
@@ -919,20 +951,6 @@ describe("cleanup on success", () => {
 });
 
 describe("engine: per-task checks and final commands", () => {
-  const withChecks = (checks: Record<string, string>): Task[] =>
-    TASKS.map((t) => (checks[t.id] ? { ...t, check: checks[t.id] } : t));
-  const plannerOf =
-    (tasks: Task[]): Handler =>
-    () => ({
-      output: { summary: "s", body: "B", tasks, declined: [] },
-    });
-  const setConfig = (repo: string, yaml: string) => {
-    write(repo, ".factory/config.yaml", yaml);
-    sh(repo, "add", "-A");
-    sh(repo, "commit", "-q", "-m", "config");
-  };
-  const eventsOf = (repo: string, id: string) =>
-    readFileSync(join(repo, ".factory", "runs", id, "events.jsonl"), "utf8");
   const taskIdOf = (o: RunAgentOptions) => o.prompt.match(/"id": "(\w+)"/)?.[1];
 
   it("new project: no install before the scaffold, one install once the manifest exists", async () => {
@@ -1293,7 +1311,7 @@ describe("engine: per-task checks and final commands", () => {
         { runAgent: fake.runAgent, io },
       );
       expect(s.status).toBe("paused");
-      expect(asked).toHaveLength(2); // the offer, then keep or pause
+      expect(asked).toHaveLength(confirm ? 2 : 1); // offered once; "no" pauses
       expect(fake.of("test-builder")).toHaveLength(confirm ? 2 : 1);
     }
   });
@@ -1514,7 +1532,7 @@ describe("engine: per-task checks and final commands", () => {
       expect(no.s.status).toBe("paused");
       const blocked = await start("CHECK: kubectl delete pod x", [false]);
       expect(blocked.asked).toHaveLength(1);
-      expect(blocked.asked[0]).toContain("Keep its changes");
+      expect(blocked.asked[0]).not.toContain("[c]");
     });
 
     it("a retry that changes nothing ends the retries, and the question says why", async () => {
@@ -1741,7 +1759,9 @@ describe("engine: per-task checks and final commands", () => {
       { cwd: repo, requirement: "x", workflow: "build" },
       { runAgent: fakeAgent().runAgent, io: fakeIO({ confirm: false }).io },
     );
-    expect(eventsOf(repo, s.id)).toMatch(/still fails after[^"]*Answer: no"/);
+    expect(eventsOf(repo, s.id)).toMatch(
+      /"status":"answered","title":"[^"]*still fails","action":"pause"/,
+    );
   });
 
   it("errors.log says which step failed and keeps the failing command's output", async () => {
@@ -1760,7 +1780,7 @@ describe("engine: per-task checks and final commands", () => {
       { cwd: repo, requirement: "x", workflow: "build" },
       { runAgent: crash.runAgent, io: fakeIO().io },
     );
-    expect(f.status).toBe("failed");
+    expect(f.status).toBe("paused"); // the user was asked, and it can be resumed
     expect(errorsOf(f.id)).toMatch(/phase plan.*PLANNER-DOWN/s);
   });
 
@@ -1778,6 +1798,93 @@ describe("engine: per-task checks and final commands", () => {
     expect(fake.of("planner")).toHaveLength(2);
     expect(fake.of("planner")[1].prompt).toContain('missing section "In short"');
     expect(fake.of("planner")[1].resume).toBe("sess-planner-1");
+    // Another answer format would throw away the session's prompt cache.
+    expect(fake.of("planner")[1].schema).toBe(fake.of("planner")[0].schema);
+  });
+
+  it("a plan sent back for its format keeps its tasks", async () => {
+    const fake = fakeAgent({
+      planner: (_o, n) => ({
+        output:
+          n === 1
+            ? { summary: "s", body: "no format", tasks: TASKS, declined: [] }
+            : { summary: "s2", body: "SHORTER", tasks: [], declined: [], commands: {}, branch: "" },
+      }),
+    });
+    fake.rawPlans = true;
+    const s = await startRun(
+      { cwd: makeRepo(), requirement: "x", workflow: "plan" },
+      { runAgent: fake.runAgent, io: fakeIO().io },
+    );
+    expect(readArtifact(s, "plan.md")).toBe("SHORTER");
+    expect(JSON.parse(readArtifact(s, "tasks.json") ?? "")).toHaveLength(TASKS.length);
+  });
+
+  const LIMIT = "You've hit your 5-hour limit · resets 2:50am";
+  const limited = { ok: false, error: "x", limit: LIMIT };
+
+  it("a usage limit pauses the run at once, and resume finishes it", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent({
+      "test-builder": (o, n) => {
+        if (n === 1) return limited;
+        write(o.cwd, "test/app.test.js", "// acceptance\n");
+      },
+    });
+    const asked: string[] = [];
+    const { io } = fakeIO();
+    io.confirm = async (m) => asked.push(m) > 0;
+    const deps = { runAgent: fake.runAgent, io };
+    const s = await startRun({ cwd: repo, requirement: "x", workflow: "build" }, deps);
+    expect(s.status).toBe("paused");
+    expect(s.note).toContain(LIMIT);
+    expect(fake.of("test-builder")).toHaveLength(1); // no retries
+    expect(asked).toEqual([]);
+    const again = await resumeRun(loadState(repo, s.id), deps);
+    expect(again.status).toBe("done");
+    expect(sh(repo, "show", `${again.branch}:test/app.test.js`)).toBe("// acceptance");
+  });
+
+  it("a usage limit during parallel tasks keeps the ones that finished", async () => {
+    const repo = makeRepo();
+    const tasks = TASKS.map((t) => (t.id === "t3" ? { ...t, deps: ["t1"] } : t));
+    let hit = false;
+    const built: string[] = [];
+    const fake = fakeAgent({
+      planner: () => ({ output: { summary: "s", body: "b", tasks, declined: [] } }),
+      "backend-builder": (o) => {
+        const id = o.prompt.match(/"id": "(t\d)"/)?.[1] ?? "";
+        if (id === "t3" && !hit) {
+          hit = true;
+          return limited;
+        }
+        built.push(id);
+        write(o.cwd, id === "t2" ? "src/app.js" : "src/util.js", "export {};\n");
+      },
+    });
+    const deps = { runAgent: fake.runAgent, io: fakeIO().io };
+    const s = await startRun({ cwd: repo, requirement: "x", workflow: "parallel" }, deps);
+    expect(s.status).toBe("paused");
+    const again = await resumeRun(loadState(repo, s.id), deps);
+    expect(again.status).toBe("done");
+    expect(built).toEqual(["t2", "t3"]); // t2 is not paid for twice
+    expect(sh(repo, "show", `${again.branch}:src/app.js`)).toBe("export {};");
+    expect(sh(repo, "show", `${again.branch}:src/util.js`)).toBe("export {};");
+  });
+
+  it("a task that wrote nothing says so, names who needs it, and stays listed as unfinished", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent({ "test-builder": () => ({ ok: false, error: "boom" }) });
+    const asked: string[] = [];
+    const { io } = fakeIO();
+    io.confirm = async (m) => asked.push(m) > 0;
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fake.runAgent, io },
+    );
+    expect(asked[0]).toContain("Task t1 wrote no files");
+    expect(s.build?.unfinished).toEqual({ t1: "wrote no files" });
+    expect(summaryLines(s).join("\n")).toMatch(/left failing.*t1: wrote no files/s);
   });
 
   it("AC-13: a failing baseline test is not auto-fixed", async () => {
@@ -2031,16 +2138,298 @@ describe("edit at gate", () => {
     expect(readArtifact(s, "overview.md")).toBe("MY OVERVIEW");
   });
 
-  it("AC-13: a failed regeneration fails the run and keeps the user's edit", async () => {
+  it("AC-13: a failed regeneration pauses the run and keeps the user's edit", async () => {
     const repo = makeRepo();
     const fake = fakeAgent({
       planner: (_o, n) => (n === 2 ? { ok: false, error: "boom" } : plan("PLAN-BODY")),
     });
     const { io, gates } = fakeIO({ onGate: editAt({ 0: "EDITED PLAN\n" }) });
     const s = await startRun(planRun(repo), { runAgent: fake.runAgent, io });
-    expect(s.status).toBe("failed");
-    expect(s.note).toContain("planner failed in phase plan");
-    expect(s.note).toContain("boom");
+    expect(s.status).toBe("paused");
+    expect(s.note).toBe("planner could not finish the plan step");
+    expect(s.problem?.cause[0]).toContain("boom");
     expect(readFileSync(gates[0].path, "utf8")).toBe("EDITED PLAN\n");
+  });
+});
+
+/** Answers problems from a script, then pauses; keeps what was shown. */
+function scripted(answers: (ProblemAction | { say: string } | ((p: Problem) => ProblemAction))[]) {
+  const shown: Problem[] = [];
+  const { io } = fakeIO();
+  let open = 0;
+  let most = 0;
+  io.problem = async (p): Promise<ProblemAnswer> => {
+    most = Math.max(most, ++open);
+    shown.push(p);
+    await new Promise((r) => setTimeout(r, 5));
+    open--;
+    const a = answers.shift() ?? "pause";
+    if (typeof a === "function") return { action: a(p) };
+    return typeof a === "string" ? { action: a } : { action: "message", message: a.say };
+  };
+  return { io, shown, most: () => most };
+}
+
+describe("problems: the user decides", () => {
+  const start = async (
+    fake: ReturnType<typeof fakeAgent>,
+    answers: Parameters<typeof scripted>[0],
+    o: { workflow?: string; config?: string } = {},
+  ) => {
+    const repo = makeRepo();
+    if (o.config) setConfig(repo, o.config);
+    const user = scripted(answers);
+    const deps = { runAgent: fake.runAgent, io: user.io };
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: o.workflow ?? "build" },
+      deps,
+    );
+    return { s, repo, ...user, deps };
+  };
+  const actions = (p: Problem) => p.choices.map((c) => c.action);
+  const t2of = (fake: ReturnType<typeof fakeAgent>) =>
+    fake.of("backend-builder").filter((c) => c.prompt.includes('"id": "t2"'));
+  /** t2's builder writes something new each time; its check passes only once it was told MAGIC. */
+  const stubborn = () => {
+    const fake = fakeAgent({
+      planner: plannerOf(
+        withChecks({ t2: "grep -q MAGIC src/app.js || { echo error: NO-MAGIC; exit 1; }" }),
+      ),
+      "backend-builder": (o, n) => {
+        if (!o.prompt.includes('"id": "t2"')) return void write(o.cwd, "src/util.js", "x\n");
+        write(o.cwd, "src/app.js", o.prompt.includes("use MAGIC") ? "MAGIC\n" : `v${n}\n`);
+        return { text: "I tried.\nFIX: tell me the magic word" };
+      },
+    });
+    return fake;
+  };
+
+  it("a message reaches the same builder with 2 fresh retries, as often as the user likes", async () => {
+    const fake = stubborn();
+    const { s, shown } = await start(fake, [{ say: "try harder" }, { say: "use MAGIC" }]);
+    expect(s.status).toBe("done");
+    expect(shown).toHaveLength(2);
+    expect(shown[0].what).toBe("Task t2 still fails its check");
+    expect(shown[0].cause[0]).toBe("error: NO-MAGIC");
+    expect(shown[0].fixes[0]).toBe("backend-builder suggests: tell me the magic word");
+    // 1 + 2 retries, the message + 2 retries, the second message
+    const calls = t2of(fake);
+    expect(calls).toHaveLength(7);
+    expect(calls[3].prompt).toContain("try harder");
+    expect(calls[3].resume).toBeDefined();
+    expect(s.build?.unfinished?.t2).toBeUndefined();
+  });
+
+  it("trying again without a message checks first, so a fix made by hand costs nothing", async () => {
+    const fake = stubborn();
+    const { s, repo } = await start(fake, [
+      () => {
+        write(t2of(fake)[0].cwd, "src/app.js", "MAGIC by hand\n");
+        return "retry";
+      },
+    ]);
+    expect(s.status).toBe("done");
+    expect(t2of(fake)).toHaveLength(3); // the first try and 2 retries, none after the hand fix
+    expect(sh(repo, "show", `${s.branch}:src/app.js`)).toBe("MAGIC by hand");
+  });
+
+  it("nothing is accepted that was not offered: a refused commit, or a planner that failed", async () => {
+    const down = fakeAgent({ planner: () => ({ ok: false, error: "PLANNER-DOWN" }) });
+    const r = await start(down, ["accept"]);
+    expect(r.s.status).toBe("paused");
+    expect(actions(r.shown[0])).toEqual(["message", "retry", "pause"]);
+    expect(r.s.problem?.cause[0]).toContain("PLANNER-DOWN");
+  });
+
+  it("a planner that failed goes on after a message", async () => {
+    const fake = fakeAgent({
+      planner: (o, n) =>
+        n === 1
+          ? { ok: false, error: "error_max_turns" }
+          : { output: { summary: "s", body: "b", tasks: TASKS, declined: [] }, text: o.prompt },
+    });
+    const { s, shown } = await start(fake, [{ say: "KEEP-IT-SHORT" }]);
+    expect(s.status).toBe("done");
+    expect(shown[0].cause[0]).toContain("ran out of steps");
+    expect(fake.of("planner")[1].prompt).toContain("KEEP-IT-SHORT");
+    expect(fake.of("planner")[1].resume).toBe("sess-planner-1");
+  });
+
+  it("a crashed code reviewer is never skipped silently; trying again runs only that reviewer", async () => {
+    const fake = fakeAgent({
+      "code-reviewer": (_o, n) => (n === 1 ? { ok: false, error: "x" } : undefined),
+    });
+    const pass = { verdict: "pass", findings: [] };
+    const run = fake.runAgent;
+    fake.runAgent = (async (o: RunAgentOptions) => {
+      const r = await run(o);
+      return o.agent.name === "code-reviewer" && r.ok ? { ...r, output: pass } : r;
+    }) as RunAgent;
+    const { s, shown } = await start(fake, ["retry"], { workflow: "feature" });
+    expect(s.status).toBe("done");
+    expect(shown.map((p) => p.what)).toEqual(["code-reviewer did not finish its review"]);
+    expect(fake.of("code-reviewer")).toHaveLength(2);
+  });
+
+  it("an accepted final failure stays in the summary, and a message goes to the fixer", async () => {
+    const config = 'commands: { build: "echo error: BOOM; false", test: "true" }\n';
+    const fake = fakeAgent();
+    const { s, shown } = await start(fake, [{ say: "LOOK-AT-X" }, "accept"], { config });
+    expect(s.status).toBe("done");
+    expect(shown.map((p) => p.what)).toEqual([
+      "The final build command still fails",
+      "The final build command still fails",
+    ]);
+    const fixes = fake
+      .of("backend-builder")
+      .filter((c) => c.prompt.includes("fails on this branch"));
+    expect(fixes).toHaveLength(5); // 2 tries, then the message and 2 more
+    expect(fixes[2].prompt).toContain("LOOK-AT-X");
+    expect(summaryLines(s).join("\n")).toContain("final build: error: BOOM");
+  });
+
+  it("a fix made by hand at a final failure is committed", async () => {
+    const repo = makeRepo();
+    setConfig(repo, 'commands: { build: "test -f by-hand.txt", test: "true" }\n');
+    const fake = fakeAgent();
+    const { io } = fakeIO();
+    io.problem = async () => {
+      write(fake.of("backend-builder")[0].cwd, "by-hand.txt", "mine\n");
+      return { action: "retry" };
+    };
+    const deps = { runAgent: fake.runAgent, io };
+    const s = await startRun({ cwd: repo, requirement: "x", workflow: "build" }, deps);
+    expect(s.status).toBe("done");
+    expect(sh(repo, "show", `${s.branch}:by-hand.txt`)).toBe("mine");
+  });
+
+  it("with maxRetries 0 a message still reaches the agent", async () => {
+    const repo = makeRepo();
+    write(
+      repo,
+      ".factory/workflows/zero.yaml",
+      "phases:\n  - { id: plan, type: egm, elephant: planner, goldfish: [reviewer-a] }\n  - { id: build, type: implement, builders: [test-builder, backend-builder], maxRetries: 0 }\n",
+    );
+    sh(repo, "add", "-A");
+    sh(repo, "commit", "-q", "-m", "wf");
+    const fake = stubborn();
+    const { io, shown } = scripted([{ say: "use MAGIC" }]);
+    const deps = { runAgent: fake.runAgent, io };
+    const s = await startRun({ cwd: repo, requirement: "x", workflow: "zero" }, deps);
+    expect(s.status).toBe("done");
+    expect(shown).toHaveLength(1);
+  });
+
+  it("parallel failures are asked one at a time, and pausing at one asks nothing more", async () => {
+    const tasks = withChecks({ t2: "echo error: T2; false", t3: "echo error: T3; false" }).map(
+      (t) => (t.id === "t3" ? { ...t, deps: ["t1"] } : t),
+    );
+    const both = await start(fakeAgent({ planner: plannerOf(tasks) }), ["accept", "accept"], {
+      workflow: "parallel",
+    });
+    expect(both.s.status).toBe("done");
+    expect(both.shown).toHaveLength(2);
+    expect(both.most()).toBe(1);
+    const one = await start(fakeAgent({ planner: plannerOf(tasks) }), ["pause"], {
+      workflow: "parallel",
+    });
+    expect(one.s.status).toBe("paused");
+    expect(one.shown).toHaveLength(1);
+    expect(one.s.problem?.what).toBe(one.shown[0].what);
+    expect(one.s.note).toBe(one.shown[0].what);
+  });
+
+  it("what the user told an agent survives pause and resume", async () => {
+    const fake = stubborn();
+    const { s, repo, deps } = await start(fake, [{ say: "REMEMBER-ME" }, "pause"]);
+    expect(s.status).toBe("paused");
+    const before = t2of(fake).length;
+    await resumeRun(loadState(repo, s.id), deps);
+    expect(t2of(fake)[before].prompt).toContain("REMEMBER-ME");
+    expect(loadState(repo, s.id).problem?.what).toBe("Task t2 still fails its check");
+  });
+
+  it("the budget question is answered once: go on, or pause", async () => {
+    const costly = () =>
+      fakeAgent({
+        "test-builder": (o) => (write(o.cwd, "test/app.test.js", "//\n"), { costUsd: 99 }),
+      });
+    const go = await start(costly(), ["accept"], { config: "budgetUsd: 5\n" });
+    expect(go.s.status).toBe("done");
+    expect(go.shown).toHaveLength(1);
+    expect(go.shown[0].what).toContain("$5 budget");
+    const stop = await start(costly(), ["pause"], { config: "budgetUsd: 5\n" });
+    expect(stop.s.status).toBe("paused");
+  });
+
+  it("the complete output is kept in the problem's file", async () => {
+    const long = "for i in $(seq 1 3000); do echo line-$i; done; echo error: LAST; false";
+    const fake = fakeAgent({ planner: plannerOf(withChecks({ t2: long })) });
+    const { shown } = await start(fake, ["pause"]);
+    const text = readFileSync(shown[0].file, "utf8");
+    expect(text).toContain("line-1\n");
+    expect(text).toContain("line-3000\nerror: LAST");
+    expect(shown[0].cause).toEqual(["error: LAST"]);
+  });
+
+  it("a second test correction keeps the first one, and the builder still can't touch tests", async () => {
+    const tasks = withChecks({
+      t2: "! grep -l WRONG test/*.test.js | sed 's/^/error: /' | grep .",
+    }).map((t) => (t.id === "t1" ? { ...t, files: ["test/a.test.js", "test/b.test.js"] } : t));
+    const fake = fakeAgent({
+      planner: plannerOf(tasks),
+      "test-builder": (o, n) => {
+        if (n === 1) for (const f of ["a", "b"]) write(o.cwd, `test/${f}.test.js`, "WRONG\n");
+        else write(o.cwd, `test/${n === 2 ? "a" : "b"}.test.js`, "right\n");
+      },
+      "backend-builder": (o, n) => {
+        if (!o.prompt.includes('"id": "t2"')) return void write(o.cwd, "src/util.js", "x\n");
+        write(o.cwd, "src/app.js", `v${n}\n`);
+        write(o.cwd, "test/a.test.js", "WRONG cheat\n"); // e.g. through Bash
+      },
+    });
+    const { s, repo, shown } = await start(fake, ["tests", "retry", "tests"]);
+    expect(s.status).toBe("done");
+    expect(shown.map((p) => actions(p).includes("tests"))).toEqual([true, false, true]);
+    for (const f of ["a", "b"])
+      expect(sh(repo, "show", `${s.branch}:test/${f}.test.js`)).toBe("right");
+  });
+
+  it("a commit that git refuses can't be accepted, only fixed", async () => {
+    const fake = fakeAgent();
+    const repo = makeRepo();
+    write(
+      repo,
+      ".git/hooks/pre-commit",
+      "#!/bin/sh\nif [ -f src/app.js ] && ! grep -q OK src/app.js; then echo 'error: HOOK'; exit 1; fi\n",
+    );
+    chmodSync(join(repo, ".git/hooks/pre-commit"), 0o755);
+    const { io, shown } = scripted(["accept"]);
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fake.runAgent, io },
+    );
+    expect(s.status).toBe("paused");
+    expect(shown).toHaveLength(1);
+    expect(shown[0].cause).toEqual(["error: HOOK"]);
+    expect(actions(shown[0])).toEqual(["message", "retry", "pause"]);
+  });
+
+  it("no to a wrong locked test lets the fixer try, as an unattended run needs", async () => {
+    const repo = makeRepo();
+    setConfig(
+      repo,
+      'commands: { build: "test ! -f src/app.js || { echo error: app.test.js; false; }" }\n',
+    );
+    const fake = fakeAgent();
+    const { io } = fakeIO({ confirm: false });
+    const deps = { runAgent: fake.runAgent, io };
+    const s = await startRun({ cwd: repo, requirement: "x", workflow: "build" }, deps);
+    expect(s.status).toBe("paused");
+    const fixes = fake
+      .of("backend-builder")
+      .filter((c) => c.prompt.includes("fails on this branch"));
+    expect(fixes).toHaveLength(2);
+    expect(fake.of("test-builder")).toHaveLength(1);
   });
 });

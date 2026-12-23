@@ -19,6 +19,7 @@ import {
 } from "./config.js";
 import { resumeRun, startRun } from "./engine.js";
 import { repoRootOf } from "./git.js";
+import { problemText } from "./problem.js";
 import { checkSdk } from "./sdkUpdate.js";
 import { errorLogPath, listRuns, loadState, readEvents } from "./state.js";
 import type { HumanIO, RunState } from "./types.js";
@@ -96,8 +97,17 @@ function summary(s: RunState): void {
     for (const [id, files] of outside) console.log(chalk.yellow(`    ${id}: ${files.join(", ")}`));
   }
   if (existsSync(errorLogPath(s))) console.log(chalk.dim(`  errors:   ${errorLogPath(s)}`));
-  if (s.status === "paused") console.log(chalk.dim(`  continue with: factory resume ${s.id}`));
-  if (s.status === "failed") process.exitCode = 1;
+  // Last, where the eye lands: what stopped the run, and how to go on.
+  if (s.status === "paused" && s.problem) {
+    const [title, ...rest] = problemText(s.problem).split("\n");
+    console.log(`\n${chalk.red.bold(title)}\n${rest.join("\n")}`);
+    console.log(chalk.dim(`Full output: ${s.problem.file}`));
+  } else if (s.status === "failed")
+    console.log(chalk.red(`\n✖ The run stopped on an unexpected error: ${s.note ?? "unknown"}`));
+  else if (s.status === "paused") console.log(chalk.yellow(`\n⏸ Paused: ${s.note ?? ""}`));
+  if (s.status === "paused" || s.status === "failed")
+    console.log(`Continue with: ${chalk.bold(`factory resume ${s.id}`)}`);
+  if (s.status === "failed" || s.problem) process.exitCode = 1;
 }
 
 async function drive(io: HumanIO, fn: () => Promise<RunState>): Promise<void> {
@@ -109,6 +119,9 @@ async function drive(io: HumanIO, fn: () => Promise<RunState>): Promise<void> {
   }
   summary(state);
 }
+
+// The factory works in worktrees, never in the virtualenv your shell has active; uv warns about it in every check.
+delete process.env.VIRTUAL_ENV;
 
 const program = new Command("factory").description(
   "Multi-agent software factory on the Claude Agent SDK",

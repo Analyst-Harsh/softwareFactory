@@ -191,9 +191,9 @@ Under the hood:
                  (independent tasks: parallel worktrees, ≤ maxParallel, merged back)
                  [test-builder] writes acceptance tests → tests are locked
                  [uiux | backend | infra builder] task card only → task check → commit
-                     └─► fail → same builder retries (max 2) → escalate to user
+                     └─► fail → same builder retries (max 2) → you decide
                  end: build → lint → test once → review [code, quality, security]
-                         P0/P1 → owning builder or fixer (max 2) → escalate to user
+                         P0/P1 → owning builder or fixer (max 2) → you decide
    5 Deliver     summary + branch name → user merges
    ────────────────────────────────────────────────────────────────────────
                              ▼ every event

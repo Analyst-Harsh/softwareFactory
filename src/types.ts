@@ -77,6 +77,7 @@ export type EventType =
   | "question" // questions asked / answered
   | "task" // { taskId, status: "start" | "done" | "failed" | "retry" }
   | "review" // { agent, verdict, findings }
+  | "problem" // a failure the user decides on: { status: "open" | "answered", title, ... }
   | "log"
   | "error";
 
@@ -126,13 +127,42 @@ export type GateDecision =
   | { action: "changes"; notes: string } // send notes back to the same agent session
   | { action: "quit" }; // save & exit; resume returns to this gate
 
+export type ProblemAction = "message" | "retry" | "tests" | "check" | "accept" | "pause";
+
+export interface ProblemChoice {
+  action: ProblemAction;
+  label: string;
+  confirm?: string; // set → ask yes/no first, showing this
+}
+
+/** Something failed and the user decides what happens next. */
+export interface Problem {
+  what: string; // one plain sentence
+  cause: string[]; // the most useful lines
+  where: string; // step · task · agent
+  command?: string;
+  tried?: string;
+  says?: { agent: string; text: string };
+  fixes: string[];
+  choices: ProblemChoice[]; // pause is always one of them
+  no: "retry" | "pause"; // what a plain "no" means: carry on trying while tries are left, else pause
+  file: string; // complete output and complete agent answer
+}
+
+export interface ProblemAnswer {
+  action: ProblemAction;
+  message?: string;
+}
+
 export interface HumanIO {
   /** Ask one batch (1-4) of questions. Returns question text -> answer (labels joined with ", " for multiSelect). */
   ask(questions: Question[]): Promise<Record<string, string>>;
   /** Show an approval gate. View/diff/edit happen inside the UI; only the final decision comes back. */
   gate(req: GateRequest): Promise<GateDecision>;
-  /** Yes/no confirmation (escalations, budget, dirty tree). */
+  /** Yes/no confirmation before a run starts (dirty tree, git init). */
   confirm(message: string): Promise<boolean>;
+  /** Show a failure with its possible fixes, and return what the user chose. */
+  problem(p: Problem): Promise<ProblemAnswer>;
   /** Live event feed for rendering. */
   notify(event: FactoryEvent): void;
   /** True once the user asked to pause ([p] / Ctrl-C). Engine checks this at safe points. */
@@ -169,8 +199,12 @@ export interface RunState {
     taskIndex: number; // next task to run
     lastTaskCommit: string; // safe point to reset to on resume
     baselineTestsPass?: boolean;
+    finished?: string[]; // tasks of an interrupted parallel wave that are already merged
+    unfinished?: Record<string, string>; // what (task id, "final test", …) -> why, for failures that were left as they are
+    notes?: Record<string, string>; // task id -> what the user told its agent, kept for a resume
     outOfScope?: Record<string, string[]>; // task id -> files it changed that its task didn't list
   };
+  problem?: Problem; // the failure the user paused at, shown again at the end
   note?: string; // why it paused/failed, shown by `factory status`
   worktreeRemoved?: boolean; // done run whose worktree was removed (branch kept)
 }

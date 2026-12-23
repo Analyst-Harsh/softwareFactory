@@ -1,4 +1,5 @@
 // Pure dashboard reducer: FactoryEvents -> view state. No I/O here.
+import { agentError, keyLines, wrap } from "../problem.js";
 import type { FactoryEvent, Finding } from "../types.js";
 import { tokensTotal } from "../usage.js";
 import { fmtCost, fmtTokens } from "./theme.js";
@@ -26,6 +27,7 @@ export interface LogLine {
   agent?: string;
   label: string; // tool name or event kind
   text: string;
+  isError?: boolean;
 }
 export interface DashState {
   title: string;
@@ -66,6 +68,21 @@ const num = (v: unknown) => (typeof v === "number" ? v : undefined);
 /** Everything on one line, so the log can wrap it to the window. */
 const oneLine = (v: unknown) => str(v).replace(/\s+/g, " ").trim();
 
+/** A failure in one line: what the factory says about it, then the first line that explains it. */
+function gist(reason: string): string {
+  const [first, ...rest] = reason.split("\n");
+  const cause = keyLines(rest.join("\n"), 1)[0]?.trim();
+  return cause ? `${first} ${cause}` : first;
+}
+
+const isErrorEvent = (e: FactoryEvent) =>
+  e.type === "error" ||
+  (e.type === "agent_end" && e.data?.ok === false) ||
+  (e.type === "task" && e.data?.status === "failed") ||
+  (e.type === "review" && e.data?.verdict === "error") ||
+  (e.type === "problem" && e.data?.status === "open") ||
+  (e.type === "log" && e.data?.problem === true);
+
 /** One-line description of an event: [label, text]. Shared by the dashboard log and plain/answers output. */
 export function describe(e: FactoryEvent): [string, string] {
   const d = e.data ?? {};
@@ -77,7 +94,7 @@ export function describe(e: FactoryEvent): [string, string] {
     case "agent_start":
       return ["start", ""];
     case "agent_end":
-      if (d.ok === false) return ["failed", str(d.error)];
+      if (d.ok === false) return ["failed", agentError(str(d.error))];
       if (d.tokens && typeof d.tokens === "object")
         return ["done", `${fmtTokens(tokensTotal(d.tokens))} tok ${fmtCost(num(d.costUsd) ?? 0)}`];
       return ["done", fmtCost(num(d.costUsd) ?? 0)];
@@ -91,8 +108,17 @@ export function describe(e: FactoryEvent): [string, string] {
         `${str(d.verdict)} · ${f.filter((x) => x.severity === "P0" || x.severity === "P1").length} blocking`,
       ];
     }
-    case "task":
-      return ["task", `${str(d.taskId)} ${str(d.status)}`.trim()];
+    case "task": {
+      const why = d.reason ? `: ${gist(str(d.reason))}` : "";
+      return ["task", `${str(d.taskId)} ${str(d.status)} ${str(d.attempt)}`.trim() + why];
+    }
+    case "problem":
+      return d.status === "answered"
+        ? ["answer", oneLine(`${str(d.action)} ${str(d.message)}`)]
+        : ["problem", str(d.title)];
+    case "log":
+      if (d.problem) return ["problem", gist(str(d.message))];
+      return ["log", str(d.message)];
     default:
       return [
         e.type,
@@ -163,36 +189,18 @@ export function reduce(s: DashState, a: Action): DashState {
       a.tokens += t;
       next.totalTokens = s.totalTokens + t;
       a.status = d.ok === false ? "failed" : "done";
-      if (d.ok === false) a.activity = str(d.error) || "failed";
+      if (d.ok === false) a.activity = d.error ? agentError(str(d.error)) : "failed";
       else if (!a.activity.includes("blocking")) a.activity = "done";
     }
     next.agents = { ...s.agents, [key]: a };
   }
 
   const [label, text] = describe(e);
-  next.log = [...s.log, { ts: e.ts, agent: e.agent, label, text }].slice(-LOG_CAP);
+  const line = { ts: e.ts, agent: e.agent, label, text, isError: isErrorEvent(e) };
+  next.log = [...s.log, line].slice(-LOG_CAP);
+  if (e.type === "error" && e.phase)
+    next.phases = next.phases.map((p) => (p.id === e.phase ? { ...p, status: "failed" } : p));
   return next;
-}
-
-/** Terminal lines a text takes when wrapped at word breaks; words longer than a line are split. */
-export function wrappedLines(text: string, width: number): number {
-  let lines = 0;
-  for (const part of text.split("\n")) {
-    let used = 0;
-    lines++;
-    for (const word of part.split(" ")) {
-      if (used && used + 1 + word.length > width) {
-        lines++;
-        used = 0;
-      }
-      used += (used ? 1 : 0) + word.length;
-      if (used > width) {
-        lines += Math.ceil(used / width) - 1;
-        used = used % width || width;
-      }
-    }
-  }
-  return lines;
 }
 
 /** The newest log lines that fit in `rows` once wrapped. Only a line too tall on its own is shortened. */
@@ -200,7 +208,7 @@ export function fitLog(log: LogLine[], width: number, rows: number): LogLine[] {
   const out: LogLine[] = [];
   let left = rows;
   for (const l of [...log].reverse()) {
-    const need = wrappedLines(l.text, width);
+    const need = wrap(l.text, width).length;
     if (need > left && out.length) break;
     if (need > left) {
       const more = " … (full text: events.jsonl)";

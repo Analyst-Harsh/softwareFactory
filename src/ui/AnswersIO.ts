@@ -1,7 +1,15 @@
 // HumanIO for unattended runs: --answers file.yaml
 import { readFileSync } from "node:fs";
 import { parse } from "yaml";
-import type { FactoryEvent, GateDecision, HumanIO, Question } from "../types.js";
+import { problemText } from "../problem.js";
+import type {
+  FactoryEvent,
+  GateDecision,
+  HumanIO,
+  Problem,
+  ProblemAnswer,
+  Question,
+} from "../types.js";
 import { describe } from "./model.js";
 import { DECIDE_TEXT } from "./theme.js";
 
@@ -34,6 +42,15 @@ export class AnswersIO implements HumanIO {
   }
   async confirm() {
     return this.file.confirm ?? false;
+  }
+  /** Never a retry of its own accord, so an unattended run always comes to an end. */
+  async problem(p: Problem): Promise<ProblemAnswer> {
+    process.stdout.write(`${problemText(p)}\nFull output: ${p.file}\n`);
+    if (!this.file.confirm) return { action: p.no };
+    const offered = (["check", "tests", "accept"] as const).find((a) =>
+      p.choices.some((c) => c.action === a),
+    );
+    return { action: offered ?? "pause" };
   }
   notify(e: FactoryEvent) {
     const [label, text] = describe(e);

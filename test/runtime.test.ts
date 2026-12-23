@@ -328,6 +328,26 @@ describe("runAgent", () => {
     expect(res).toMatchObject({ ok: false, error: "boom", sessionId: "s" });
   });
 
+  it.each([
+    ["rate_limit", "You've hit your 5-hour limit · resets 2:50am"],
+    ["billing_error", "Credit balance is too low"],
+  ])("reports a %s as a limit, with Claude's own words", async (error, text) => {
+    setQueryImpl(async function* () {
+      yield { type: "assistant", error, message: { content: [{ type: "text", text }] } } as never;
+      throw new Error(`Claude Code returned an error result: ${text}`);
+    });
+    const res = await runAgent({
+      agent,
+      prompt: "go",
+      cwd: "/r",
+      runId: "r",
+      phase: "p",
+      emit: () => {},
+      io: {} as HumanIO,
+    });
+    expect(res).toMatchObject({ ok: false, limit: text });
+  });
+
   it("maps error results", async () => {
     setQueryImpl(async function* () {
       yield {

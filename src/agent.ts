@@ -38,6 +38,7 @@ export interface AgentResult<T = unknown> {
   costUsd: number;
   tokens?: TokenUsage;
   error?: string;
+  limit?: string; // Claude's words when the usage limit or the credits ran out: retrying can't help
 }
 
 export type RunAgent = <T = unknown>(o: RunAgentOptions) => Promise<AgentResult<T>>;
@@ -282,6 +283,7 @@ export const runAgent: RunAgent = async <T = unknown>(
       },
     };
 
+  let limit: string | undefined;
   let model: string | undefined; // the exact version that answered, e.g. what "opus" stood for
   let result: AgentResult<T> = {
     ok: false,
@@ -296,6 +298,10 @@ export const runAgent: RunAgent = async <T = unknown>(
         sessionId = msg.session_id;
         emit("agent_start", { sessionId, resumed: !!o.resume });
       } else if (msg.type === "assistant") {
+        const isLimit = msg.error === "rate_limit" || msg.error === "billing_error";
+        limit = isLimit
+          ? msg.message.content.map((b) => (b.type === "text" ? b.text : "")).join("") || msg.error
+          : undefined;
         if (msg.message.model && msg.message.model !== "<synthetic>") model = msg.message.model;
         for (const b of msg.message.content) {
           if (b.type === "text" && b.text.trim())
@@ -350,6 +356,7 @@ export const runAgent: RunAgent = async <T = unknown>(
       error: e instanceof Error ? e.message : String(e),
     };
   }
+  if (!result.ok && limit) result.limit = limit;
   try {
     emit("agent_end", {
       ok: result.ok,

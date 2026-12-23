@@ -1,10 +1,11 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { renderToString } from "ink";
+import { PassThrough } from "node:stream";
+import { render, renderToString } from "ink";
 import { createElement } from "react";
 import { afterAll, describe, expect, it } from "vitest";
-import type { FactoryEvent, Question } from "../src/types.js";
+import type { FactoryEvent, Problem, ProblemAnswer, Question } from "../src/types.js";
 import { AnswersIO } from "../src/ui/AnswersIO.js";
 import { Dashboard } from "../src/ui/Dashboard.js";
 import { startGui } from "../src/ui/gui.js";
@@ -17,6 +18,7 @@ import {
   reduce,
   visibleAgents,
 } from "../src/ui/model.js";
+import { ProblemPanel } from "../src/ui/ProblemPanel.js";
 import { modelBadge } from "../src/ui/theme.js";
 
 const ev = (type: FactoryEvent["type"], extra: Partial<FactoryEvent> = {}): FactoryEvent => ({
@@ -324,5 +326,106 @@ describe("gui server", () => {
     } finally {
       gui.close();
     }
+  });
+});
+
+describe("problem panel", () => {
+  const problem = (extra: Partial<Problem> = {}): Problem => {
+    const file = join(tmp, `problem-${Math.random()}.txt`);
+    writeFileSync(file, "COMPLETE OUTPUT\n");
+    return {
+      what: "Task T5 wrote no files",
+      cause: ["test-builder ran out of steps before it finished"],
+      where: "build · T5 Tests · test-builder",
+      fixes: ["test-builder suggests: tell me the module"],
+      choices: [
+        { action: "message", label: "Write a message to test-builder" },
+        { action: "retry", label: "Let test-builder try again" },
+        { action: "accept", label: "Accept: continue without T5", confirm: "Left as it is." },
+        { action: "pause", label: "Pause the run" },
+      ],
+      no: "pause",
+      file,
+      ...extra,
+    };
+  };
+  /** Render the panel on a fake terminal and press keys. */
+  const open = (p = problem()) => {
+    const stdin = Object.assign(new PassThrough(), {
+      isTTY: true,
+      setRawMode: () => {},
+      ref: () => {},
+      unref: () => {},
+    });
+    const stdout = Object.assign(new PassThrough(), { columns: 80, rows: 24, isTTY: true });
+    let screen = "";
+    stdout.on("data", (d) => {
+      screen += d;
+    });
+    const answers: ProblemAnswer[] = [];
+    const app = render(
+      createElement(ProblemPanel, {
+        problem: p,
+        pausing: false,
+        onDone: (a: ProblemAnswer) => void answers.push(a),
+      }),
+      { stdin, stdout, debug: true, exitOnCtrlC: false, patchConsole: false } as never,
+    );
+    const press = async (...keys: string[]) => {
+      for (const k of keys) {
+        await new Promise((r) => setTimeout(r, 40));
+        screen = "";
+        stdin.write(k);
+      }
+      await new Promise((r) => setTimeout(r, 40));
+      return screen;
+    };
+    return { press, answers, close: () => app.unmount() };
+  };
+
+  it("accepting takes two different keys; Enter and other keys do nothing", async () => {
+    const { press, answers, close } = open();
+    await press("\r", "x", "y");
+    expect(answers).toEqual([]);
+    expect(await press("a")).toContain("Left as it is.");
+    await press("\r", "n");
+    expect(answers).toEqual([]);
+    await press("a", "y");
+    expect(answers).toEqual([{ action: "accept" }]);
+    close();
+  });
+
+  it("a message is typed and sent with Enter; [v] shows the complete output", async () => {
+    const { press, answers, close } = open();
+    expect(await press("v")).toContain("COMPLETE OUTPUT");
+    await press("q", "m", "use the date helper", "\r");
+    expect(answers).toEqual([{ action: "message", message: "use the date helper" }]);
+    close();
+  });
+
+  it("an answers file never retries by itself and pauses unless confirm is true", async () => {
+    const io = (body: string) => {
+      const file = join(tmp, "p.yaml");
+      writeFileSync(file, body);
+      return new AnswersIO(file);
+    };
+    expect(await io("answers: {}\n").problem(problem())).toEqual({ action: "pause" });
+    expect(await io("answers: {}\n").problem(problem({ no: "retry" }))).toEqual({
+      action: "retry",
+    });
+    expect(await io("confirm: true\n").problem(problem())).toEqual({ action: "accept" });
+    const only = problem({ choices: [{ action: "retry", label: "r" }] });
+    expect(await io("confirm: true\n").problem(only)).toEqual({ action: "pause" });
+  });
+
+  it("the log marks errors with a sign and says why, not only that a task retries", () => {
+    let s = initialState({ title: "t", phases: [{ id: "build", type: "x" }] });
+    const reason = "check failed (`x`):\nfine\nE902 No such file\n";
+    s = reduce(s, ev("task", { data: { taskId: "T5", status: "retry", attempt: 1, reason } }));
+    s = reduce(s, ev("problem", { data: { status: "open", title: "Task T5 wrote no files" } }));
+    const props = { state: s, columns: 120, rows: 40, keysActive: false, onPause: () => {} };
+    const out = renderToString(createElement(Dashboard, props), { columns: 120 });
+    expect(out).toContain("T5 retry 1: check failed (`x`): E902 No such file");
+    expect(out).toContain("✖ Task T5 wrote no files");
   });
 });

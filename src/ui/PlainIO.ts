@@ -1,8 +1,18 @@
 // HumanIO for non-TTY / --plain: chalk timeline + readline prompts.
+import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import chalk from "chalk";
 import ora, { type Ora } from "ora";
-import type { FactoryEvent, GateDecision, GateRequest, HumanIO, Question } from "../types.js";
+import { KEYS, layout, problemText, rowText } from "../problem.js";
+import type {
+  FactoryEvent,
+  GateDecision,
+  GateRequest,
+  HumanIO,
+  Problem,
+  ProblemAnswer,
+  Question,
+} from "../types.js";
 import {
   diffSnapshot,
   editLabel,
@@ -37,12 +47,16 @@ export class PlainIO implements HumanIO {
     } else console.log(line);
   }
 
-  private async prompt(q: string): Promise<string> {
+  /** `atEnd` is the answer if the input ends first; without it, readline would never settle. */
+  private async prompt(q: string, atEnd?: string): Promise<string> {
     const rl = createInterface({ input: process.stdin, output: process.stdout });
     rl.on("SIGINT", this.onSigint);
     this.spinner?.stop();
     try {
-      return (await rl.question(q)).trim();
+      const ended = new Promise<string>((r) => {
+        if (atEnd !== undefined) rl.once("close", () => r(atEnd));
+      });
+      return (await Promise.race([rl.question(q), ended])).trim();
     } finally {
       rl.close();
     }
@@ -128,7 +142,36 @@ export class PlainIO implements HumanIO {
     return /^y(es)?$/i.test(await this.prompt(`${message} [y/N] `));
   }
 
+  async problem(p: Problem): Promise<ProblemAnswer> {
+    const [title, ...rest] = problemText(p).split("\n");
+    console.log(`\n${chalk.red.bold(title)}\n${rest.join("\n")}\nFull output: ${p.file}\n`);
+    for (const r of layout(p, 100).filter((x) => x.kind === "choice")) console.log(rowText(r));
+    for (;;) {
+      const key = (await this.prompt("choose: ", "p")).toLowerCase();
+      if (key === "v") {
+        console.log(readFileSync(p.file, "utf8"));
+        continue;
+      }
+      if (key === "n" || key === "no") return { action: p.no };
+      const wanted = key === "y" || key === "yes" ? "a" : key;
+      const choice = p.choices.find((c) => KEYS[c.action] === wanted);
+      if (!choice) {
+        if (!process.stdin.isTTY) return { action: "pause" }; // nobody there to correct it
+        console.log(chalk.red("invalid choice"));
+      } else if (choice.action === "message") {
+        const message = await this.prompt("your message (Enter sends, empty goes back): ", "");
+        if (message) return { action: "message", message };
+      } else if (
+        !choice.confirm ||
+        !process.stdin.isTTY ||
+        (await this.confirm(`${choice.label}?\n${choice.confirm}`))
+      )
+        return { action: choice.action };
+    }
+  }
+
   notify(e: FactoryEvent) {
+    if (e.type === "problem" && e.data?.status === "open") return; // problem() prints it in full
     const [label, text] = describe(e);
     if (e.type === "phase_start") this.print(chalk.cyan(`${sym.goldfish} ${e.phase}`));
     else if (e.type === "agent_start") {

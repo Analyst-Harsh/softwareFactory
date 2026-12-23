@@ -172,7 +172,10 @@ export function runReport(jsonl: string): string[] {
       retries.set(id, (retries.get(id) ?? 0) + 1);
     } else if (ev.type === "question" && Array.isArray(data.questions)) {
       byAgents += data.questions.length;
-    } else if (ev.type === "log" && String(data.message).startsWith("Asked: ")) {
+    } else if (
+      (ev.type === "problem" && data.status === "answered") ||
+      (ev.type === "log" && String(data.message).startsWith("Asked: ")) // runs before problem events
+    ) {
       byFactory++;
     }
   }
@@ -206,6 +209,9 @@ export function branchLabel(s: RunState): string {
 export function summaryLines(s: RunState): string[] {
   const open = s.openFindings ?? [];
   const notes = open.length ? ["  review notes (not fixed):", ...open.map((f) => `    ${f}`)] : [];
+  const unfinished = Object.entries(s.build?.unfinished ?? {});
+  if (unfinished.length)
+    notes.unshift("  ⚠ left failing:", ...unfinished.map(([id, why]) => `    ${id}: ${why}`));
   const review = `  review:   git diff ${s.baseRef.slice(0, 12)}...${s.branch}`;
   if (s.status === "done") {
     return [

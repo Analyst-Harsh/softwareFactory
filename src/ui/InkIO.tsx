@@ -1,16 +1,26 @@
 import { ConfirmInput } from "@inkjs/ui";
 import { Box, type Instance, render, Text, useInput, useWindowSize } from "ink";
 import { useRef, useSyncExternalStore } from "react";
-import type { FactoryEvent, GateDecision, GateRequest, HumanIO, Question } from "../types.js";
+import type {
+  FactoryEvent,
+  GateDecision,
+  GateRequest,
+  HumanIO,
+  Problem,
+  ProblemAnswer,
+  Question,
+} from "../types.js";
 import { Dashboard } from "./Dashboard.js";
 import { GatePanel } from "./GatePanel.js";
 import { type Action, type DashState, initialState, reduce } from "./model.js";
+import { ProblemPanel } from "./ProblemPanel.js";
 import { QuestionPanel } from "./QuestionPanel.js";
 import { theme } from "./theme.js";
 
 type Pending =
   | { kind: "ask"; questions: Question[]; resolve: (a: Record<string, string>) => void }
   | { kind: "gate"; req: GateRequest; resolve: (d: GateDecision) => void }
+  | { kind: "problem"; problem: Problem; resolve: (a: ProblemAnswer) => void }
   | { kind: "confirm"; message: string; resolve: (b: boolean) => void };
 
 interface Snapshot {
@@ -55,6 +65,16 @@ function App({ store, onExit }: { store: Store; onExit: () => void }) {
     else store.dispatch({ type: "pause" });
   });
   const p = queue[0];
+  // A problem gets the whole window: the dashboard would push its fixes off a small one.
+  if (p?.kind === "problem")
+    return (
+      <ProblemPanel
+        key={p.problem.file}
+        problem={p.problem}
+        pausing={dash.pausing}
+        onDone={store.finish(p, p.resolve)}
+      />
+    );
   let panel = null;
   if (p?.kind === "ask")
     panel = (
@@ -118,6 +138,11 @@ export class InkIO implements HumanIO {
   confirm(message: string) {
     return new Promise<boolean>((resolve) =>
       this.store.enqueue({ kind: "confirm", message, resolve }),
+    );
+  }
+  problem(problem: Problem) {
+    return new Promise<ProblemAnswer>((resolve) =>
+      this.store.enqueue({ kind: "problem", problem, resolve }),
     );
   }
   notify(e: FactoryEvent) {

@@ -180,7 +180,7 @@ export function planFormatProblems(body: string): string[] {
 }
 
 export function planFormatPrompt(problems: string[]): string {
-  return `The plan does not follow the fixed format:\n${problems.map((p) => `- ${p}`).join("\n")}\n\nReturn only "summary" and the full corrected "body". The tasks and commands stay as they are, so keep every decision; if it is too long, shorten the wording and leave detail to the task cards.\n\n${PLAN_FORMAT}`;
+  return `The plan does not follow the fixed format:\n${problems.map((p) => `- ${p}`).join("\n")}\n\nReturn "summary" and the full corrected "body". The tasks, declined findings, commands and branch stay as they are, so leave those empty ([], [], {} and "") and keep every decision; if it is too long, shorten the wording and leave detail to the task cards.\n\n${PLAN_FORMAT}`;
 }
 
 const PLAN_FORMAT = `The user reads "body" to decide whether to approve, and may not know this code. Use exactly these "## " headings, in this order. Everything before "Technical details" is in plain English: short sentences, everyday words, no function names, and any needed technical term explained in a few words. Write "None." in a section with nothing to say. The whole body is ${limitText("plan.md")}.
@@ -272,7 +272,7 @@ export function taskCard(
   const check = task.check
     ? `Verify your work only with: \`${task.check}\`\n${WRONG_CHECK}`
     : "No check command: verify by reading your change.";
-  return `# Task card\n\`\`\`json\n${JSON.stringify(task, null, 2)}\n\`\`\`\n\n# Plan summary\n${planSummary}\n\n# Check\n${check}\n\n# Project commands (run by the factory once at the end; do not run them yourself)\n${cmds || "(none configured)"}\n\n# Rules\n- Do only this task; stay within its files where possible.\n- Do not run the full build, lint or test suite.\n${tests}\n- Do not commit, merge or push; the factory commits for you.\n- Finish with a short summary of what you changed.`;
+  return `# Task card\n\`\`\`json\n${JSON.stringify(task, null, 2)}\n\`\`\`\n\n# Plan summary\n${planSummary}\n\n# Check\n${check}\n\n# Project commands (run by the factory once at the end; do not run them yourself)\n${cmds || "(none configured)"}\n\n# Rules\n- Do only this task; stay within its files where possible.\n- Do not run the full build, lint or test suite.\n${tests}\n- Do not commit, merge or push; the factory commits for you.\n- ${CANT_FIX}\n- Finish with a short summary of what you changed.`;
 }
 
 /** The planner writes checks without being able to run them, so one can be wrong. */
@@ -282,9 +282,17 @@ const WRONG_CHECK = `If the check command itself is broken (e.g. an unknown or r
 export const suggestedCheck = (text: string): string | undefined =>
   text.match(/^CHECK: *`?(.+?)`? *$/m)?.[1];
 
+/** The user decides what happens to a failure, so the agent says what would help instead of working around it. */
+const CANT_FIX = `If you cannot fix it, do not work around it: end your final text with one line "FIX: <what the user could tell you, decide or do>", in plain words.`;
+
+/** What the user wrote at a failure. */
+export const userNote = (text: string): string =>
+  `The user looked at this failure and wrote:\n\n${text}\n\nFollow this over your earlier approach. The rules about locked tests and silenced checks still hold.`;
+
+export const CARRY_ON = "Carry on from where you stopped, and return your complete answer.";
+
 /** Making a check pass by switching it off is not a fix. */
-const NO_SILENCING =
-  "Do not silence, ignore or loosen a lint, type or test rule, or its settings, to get a pass; if only that would help, change nothing and say so in your final text.";
+const NO_SILENCING = `Do not silence, ignore or loosen a lint, type or test rule, or its settings, to get a pass; if only that would help, change nothing and say so in your final text. ${CANT_FIX}`;
 
 export function retryPrompt(failure: string, isTestBuilder = false, taskId?: string): string {
   const task = taskId ? `Task "id": "${taskId}"\n\n` : "";
@@ -292,11 +300,11 @@ export function retryPrompt(failure: string, isTestBuilder = false, taskId?: str
 }
 
 export function testFixPrompt(files: string[], failure: string): string {
-  return `A builder cannot pass its check, and it may not edit tests. Decide whether the test itself is wrong:\n\n${failure}\n\nYou may change only: ${files.join(", ")}.\n- Fix a test only for its own mistake, e.g. a type or lint error, a wrong import or path, or an expectation that contradicts the requirement.\n- Do not weaken, skip or delete a test, and do not silence a rule, to get a pass.\n- If the code is wrong and the test is right, change nothing and say so in your final text.`;
+  return `A builder cannot pass its check, and it may not edit tests. Decide whether the test itself is wrong:\n\n${failure}\n\nYou may change only: ${files.join(", ")}.\n- Fix a test only for its own mistake, e.g. a type or lint error, a wrong import or path, or an expectation that contradicts the requirement.\n- Do not weaken, skip or delete a test, and do not silence a rule, to get a pass.\n- If the code is wrong and the test is right, change nothing and say so in your final text.\n- ${CANT_FIX}`;
 }
 
 export function typeFixPrompt(files: string[], cmd: string, output: string): string {
-  return `The code is written, and type-checking your tests against it (\`${cmd}\`) fails:\n\n${output}\n\nFix the type errors that are the tests' own mistake, in: ${files.join(", ")}. Rerun only that command to verify.\n- Do not weaken, skip or delete a test. A suppression is only for a test that breaks a type on purpose, with the reason on the same line.\n- If a test is right and the code does not match its card's interfaces, leave that test alone and say so in your final text.`;
+  return `The code is written, and type-checking your tests against it (\`${cmd}\`) fails:\n\n${output}\n\nFix the type errors that are the tests' own mistake, in: ${files.join(", ")}. Rerun only that command to verify.\n- Do not weaken, skip or delete a test. A suppression is only for a test that breaks a type on purpose, with the reason on the same line.\n- If a test is right and the code does not match its card's interfaces, leave that test alone and say so in your final text.\n- ${CANT_FIX}`;
 }
 
 export function commandFixPrompt(name: string, cmd: string, output: string): string {

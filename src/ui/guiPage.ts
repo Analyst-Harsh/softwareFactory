@@ -66,6 +66,7 @@ export const guiPage = `<!DOCTYPE html>
     if (e.type === "agent_end") return d.ok === false ? ["failed", d.error || ""] : ["done", money(d.costUsd)];
     if (e.type === "phase_start" || e.type === "phase_end") return [e.type === "phase_start" ? "phase" : "phase\\u2713", e.phase || ""];
     if (e.type === "review") { var f = d.findings || []; return ["review", d.verdict + " \\u00b7 " + f.filter(function (x) { return x.severity === "P0" || x.severity === "P1"; }).length + " blocking"]; }
+    if (e.type === "problem") return d.status === "open" ? ["problem", d.title] : ["answer", d.action + " " + (d.message || "")];
     return [e.type, d.message || d.title || d.text || (e.data ? JSON.stringify(e.data) : "")];
   }
   function apply(e) {
@@ -85,8 +86,9 @@ export const guiPage = `<!DOCTYPE html>
       else if (e.type === "agent_end") { a.cost += d.costUsd || 0; S.cost += d.costUsd || 0; a.status = d.ok === false ? "failed" : "done"; if (d.ok === false) a.act = d.error || "failed"; }
       else a.act = (e.type === "tool_use" ? D[0] + " " : "") + D[1];
     }
-    if (e.type === "gate") S.gate = d.decision || d.action ? null : (d.title || "Approval gate") + (d.path ? " \\u00b7 " + d.path : "");
-    if (e.type === "run_start") S.status = "running";
+    if (e.type === "gate") S.gate = d.decision || d.action ? null : "approval: " + (d.title || "gate") + (d.path ? " \\u00b7 " + d.path : "");
+    if (e.type === "problem") S.gate = d.status === "open" ? "problem: " + d.title : null;
+    if (e.type === "run_start") { S.status = "running"; S.gate = null; }
     if (e.type === "run_end") S.status = d.status || "done";
     var row = el("div");
     row.append(el("span", "t", new Date(e.ts).toTimeString().slice(0, 8) + " "), el("span", "a", e.agent || ""), el("span", "k", D[0]), el("span", "x", D[1]));
@@ -110,7 +112,7 @@ export const guiPage = `<!DOCTYPE html>
         c.append(n, el("div", "act", a.act)); ag.append(c);
       });
     $("cost").textContent = money(S.cost);
-    var g = $("gate"); g.style.display = S.gate ? "block" : "none"; g.textContent = S.gate ? "\\u23f8 Waiting for approval in the CLI: " + S.gate : "";
+    var g = $("gate"); g.style.display = S.gate ? "block" : "none"; g.textContent = S.gate ? "\\u23f8 Waiting for you in the CLI: " + S.gate : "";
     if (S.status) { $("status").textContent = S.status; $("status").className = "pill " + S.status; }
   }
   var pending = false;

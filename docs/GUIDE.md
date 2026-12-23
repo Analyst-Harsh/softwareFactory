@@ -63,12 +63,57 @@ from the saved phase. If it was mid-build, the worktree resets to the last task 
 again. Planner and clarify sessions resume their SDK conversation, so context is not lost. Hitting the
 run budget also pauses the run cleanly.
 
+If your Claude usage limit is reached or your API credits run out, the run pauses at once with Claude's own message,
+which says when a limit resets. No retries are spent. Resume once you have usage again: the interrupted task runs
+again, and parallel tasks that had finished are kept. If it happens during planning, the planning step starts over.
+
 ## When something goes wrong
+
+The agents first try to fix a failure themselves. When their tries are used up, or when only you can decide, the factory
+shows the problem and waits:
+
+```
+✖ PROBLEM · Task T5 wrote no files
+
+Cause       test-builder ran out of steps before it finished
+Where       build · T5 Tests for the export · test-builder
+Tried       3 tries: the first and 2 more
+Agent said  test-builder: I could not find the date helper that the task card names.
+
+Possible fixes
+  - test-builder suggests: tell me which module holds the date helper
+  - It ran out of steps: [r] lets it carry on from where it stopped
+
+[m] Write a message to test-builder; it then has 2 fresh retries
+[r] Let test-builder try again
+[a] Accept: continue without T5 (T6 needs it)
+[p] Pause the run (T5 starts over on resume)
+[v] View the full output
+```
+
+| Key | What happens |
+|---|---|
+| `m` | Your words go to the agent, and its retries start again. Do this as often as you like. A task keeps your messages for a resume |
+| `r` | Checks again first, so a fix you made by hand or a tool you installed costs nothing. If it still fails, the agent tries again. After an agent error, the agent goes straight on |
+| `t` | Only when the output names a test: the test builder checks whether the test is wrong |
+| `c` | Only when an agent says the check is wrong: shows the old and the new command, then uses the new one |
+| `a` | Asks yes or no, then leaves the failure as it is. The closing summary lists it under "left failing" |
+| `p` | Pauses. `factory resume` goes on from the last safe point |
+| `v` | The complete output and the agent's complete answer, also kept in `.factory/runs/<id>/problems/` |
+
+Nothing is accepted without you. Some problems can't be accepted at all: a commit your git hooks refuse, and a planner or
+document agent that failed, because the next steps need its work. A code reviewer that crashes is a problem too, so a
+review is never skipped silently. Parallel tasks ask one at a time.
+
+If you edit the worktree yourself, choose `r` before you pause: pausing discards uncommitted edits.
+
+With `--answers`, `confirm: true` takes the corrected check, the test builder or accept, in that order. Without it, the
+agents use the tries they have left and then the run pauses. A run paused at a problem ends with exit code 1.
 
 `.factory/runs/<id>/errors.log` lists every problem of a run in order: the time, the phase, the task, the agent and
 the full reason, including blocking review findings and the output of a failed check, install, commit or final command. It also keeps problems
 that a retry fixed. The end of a run prints its path. `events.jsonl` beside it has everything else that happened,
-including each yes/no question you were asked and your answer. Findings the last code review left open are listed
+including each problem you were shown and your answer. Findings the last code review left open are listed
 in the closing summary.
 
 ## Cleaning up
@@ -278,11 +323,11 @@ Unknown agent names fail fast when the workflow loads.
   always on screen.
 - **Capped retries:** a failing task check goes back to its builder, and a failing final command or P0/P1
   review finding goes to the fixer (or the owning task's builder), up to `maxRetries` times. After
-  that, you decide. A commit your repo's git hooks refuse is retried the same way, then pauses the run;
+  that, you decide ([how](#when-something-goes-wrong)). A commit your repo's git hooks refuse is retried the same way;
   the factory never skips hooks.
 - **Checks after review fixes:** the final commands run again after every round of review fixes, before the next review.
   If the builders changed nothing, you decide instead of paying for another review. A failure you accept isn't
-  fixed again in that session.
+  fixed again in that session, but a new error in the same command is.
 - **A wrong check:** the planner writes each task's check without running it, so it can be mistaken. A builder can
   suggest a corrected command; you see both and decide. Retries also stop as soon as one changes nothing.
 - **Plan review rounds:** only blocking findings start another round. Before you see the plan, the planner settles every
@@ -291,7 +336,7 @@ Unknown agent names fail fast when the workflow loads.
 - **Types in tests:** tests are written before the code, so their own check only lints. Once all code is written, the factory
   type-checks them. Errors go straight to the test builder; if it changes nothing useful, the fixer looks at the code, and then you decide.
 - **A wrong test:** builders can't edit tests, so a mistake in one would block them. If a builder is out of retries,
-  or a final command fails, and the failure names a test file, the factory asks whether the test builder may check it. Say yes only if the
+  or a final command fails, and the failure names a test file, you can let the test builder check it. Do that only if the
   message points at the test itself. The test builder is told never to weaken a test, and its change is listed
   under "edits outside their task".
 - **Sandbox:** Bash runs sandboxed, with network limited to package registries. Outside the worktree it may

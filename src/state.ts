@@ -98,13 +98,25 @@ export function errorEntry(ev: FactoryEvent): string | undefined {
   else if (ev.type === "review" && d.verdict === "error") what = "reviewer failed";
   else if (ev.type === "review" && blocking.length) what = "blocking review findings";
   else if (ev.type === "log" && d.problem) what = "problem";
+  else if (ev.type === "problem") what = d.status === "open" ? "you were asked" : "you chose";
   else if (ev.type === "task" && d.status === "retry") what = `task retry ${d.attempt}`;
   else if (ev.type === "task" && d.status === "failed") what = "task failed";
   else return undefined;
   const where = [ev.phase && `phase ${ev.phase}`, d.taskId && `task ${d.taskId}`, ev.agent];
   const found = blocking.map((f) => `${f.severity} ${f.issue}${f.file ? ` (${f.file})` : ""}`);
-  const why = [d.message ?? d.reason ?? d.error, d.detail, ...found].filter(Boolean).join("\n");
+  const why = [d.title, d.action, d.message ?? d.reason ?? d.error, d.detail, d.file, ...found]
+    .filter(Boolean)
+    .join("\n");
   return `=== ${[ev.ts, what, ...where].filter(Boolean).join(" · ")}\n${why}\n\n`;
+}
+
+/** Keep a failure's complete text beside the run; the screen only shows the useful part. */
+export function writeProblem(s: RunState, text: string): string {
+  const dir = join(runDir(s.repoRoot, s.id), "problems");
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, `${readdirSync(dir).length + 1}.txt`);
+  writeFileSync(file, text);
+  return file;
 }
 
 export const errorLogPath = (s: RunState) => join(runDir(s.repoRoot, s.id), "errors.log");
