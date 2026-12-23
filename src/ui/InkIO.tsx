@@ -47,7 +47,7 @@ class Store {
 
 function App({ store, onExit }: { store: Store; onExit: () => void }) {
   const { dash, queue } = useSyncExternalStore(store.subscribe, store.get);
-  const { columns } = useWindowSize();
+  const { columns, rows } = useWindowSize();
   const ctrlC = useRef(0);
   useInput((input, key) => {
     if (!(key.ctrl && input === "c")) return;
@@ -79,7 +79,8 @@ function App({ store, onExit }: { store: Store; onExit: () => void }) {
   return (
     <Dashboard
       state={dash}
-      columns={Math.min(columns, 120)}
+      columns={columns}
+      rows={rows}
       keysActive={!p}
       onPause={() => store.dispatch({ type: "pause" })}
     >

@@ -1,9 +1,12 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { renderToString } from "ink";
+import { createElement } from "react";
 import { afterAll, describe, expect, it } from "vitest";
 import type { FactoryEvent, Question } from "../src/types.js";
 import { AnswersIO } from "../src/ui/AnswersIO.js";
+import { Dashboard } from "../src/ui/Dashboard.js";
 import { startGui } from "../src/ui/gui.js";
 import {
   agentStats,
@@ -14,6 +17,7 @@ import {
   reduce,
   visibleAgents,
 } from "../src/ui/model.js";
+import { modelBadge } from "../src/ui/theme.js";
 
 const ev = (type: FactoryEvent["type"], extra: Partial<FactoryEvent> = {}): FactoryEvent => ({
   ts: new Date().toISOString(),
@@ -97,6 +101,64 @@ describe("dashboard reducer", () => {
     expect(s.log.length).toBe(LOG_CAP);
     expect(s.log.at(-1)?.text).toBe(`m${LOG_CAP + 49}`);
     expect(reduce(s, { type: "pause" }).pausing).toBe(true);
+  });
+});
+
+describe("dashboard view", () => {
+  const long = Array.from({ length: 60 }, (_, i) => `word${i}`).join(" ");
+  const view = (columns: number, rows: number, texts: string[]) => {
+    let s = initialState({ title: "t", phases: [] });
+    for (const text of texts)
+      s = reduce(
+        s,
+        ev("agent_text", {
+          agent: "ai-architect-reviewer",
+          data: { role: "goldfish", model: "claude-opus-5-6", text },
+        }),
+      );
+    const props = { state: s, columns, rows, keysActive: false, onPause: () => {} };
+    return renderToString(createElement(Dashboard, props), { columns });
+  };
+
+  it.each([80, 120, 200])("shows a long log line in full at %i columns", (columns) => {
+    const out = view(columns, 50, [long]);
+    const log = out.slice(out.lastIndexOf("say"));
+    for (const word of long.split(" ")) expect(log).toContain(word);
+    for (const line of out.split("\n")) expect(line.length).toBeLessThanOrEqual(columns);
+  });
+
+  it.each([
+    [80, 24],
+    [90, 30],
+    [100, 40],
+    [130, 50],
+  ])("fits a %ix%i window and keeps the newest line", (columns, rows) => {
+    const names = ["clarify", "approve-requirements", "overview", "approve-overview", "plan"];
+    const phases = [...names, "approve-plan", "build", "review"].map((id) => ({ id, type: "x" }));
+    let s = initialState({ title: "t", phases });
+    for (let i = 0; i < 30; i++)
+      s = reduce(s, ev("agent_text", { agent: `agent-${i % 8}`, data: { text: long } }));
+    s = reduce(s, ev("agent_text", { agent: "agent-1", data: { text: "NEWEST" } }));
+    const props = { state: s, columns, rows, keysActive: false, onPause: () => {} };
+    const out = renderToString(createElement(Dashboard, props), { columns });
+    expect(out.split("\n").length).toBeLessThan(rows);
+    expect(out.slice(out.lastIndexOf("say"))).toContain("NEWEST");
+  });
+
+  it("shows the agent's full name and its model", () => {
+    const out = view(100, 40, ["hi"]);
+    expect(out).toContain("Opus 5.6");
+    expect(out.slice(out.lastIndexOf(":"))).toContain("ai-architect-reviewer");
+  });
+
+  it("modelBadge names the model and version", () => {
+    const label = (id: string) => modelBadge(id).label;
+    expect(label("claude-sonnet-5-6")).toBe("Sonnet 5.6");
+    expect(label("claude-sonnet-5")).toBe("Sonnet 5");
+    expect(label("claude-haiku-4-5-20251001")).toBe("Haiku 4.5");
+    expect(label("claude-opus-4-20250514")).toBe("Opus 4");
+    expect(label("claude-opus-4-6[1m]")).toBe("Opus 4.6");
+    expect(label("my-gateway-model")).toBe("my-gateway-model");
   });
 });
 

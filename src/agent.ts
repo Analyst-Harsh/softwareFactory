@@ -166,7 +166,7 @@ function summarize(input: Record<string, unknown>): string {
     input.pattern ??
     input.url ??
     input.description;
-  return cut(typeof v === "string" ? v : JSON.stringify(input), 120);
+  return cut(typeof v === "string" ? v : JSON.stringify(input), 500);
 }
 
 export const runAgent: RunAgent = async <T = unknown>(
@@ -274,6 +274,7 @@ export const runAgent: RunAgent = async <T = unknown>(
       },
     };
 
+  let model: string | undefined; // the exact version that answered, e.g. what "opus" stood for
   let result: AgentResult<T> = {
     ok: false,
     text: "",
@@ -287,12 +288,18 @@ export const runAgent: RunAgent = async <T = unknown>(
         sessionId = msg.session_id;
         emit("agent_start", { sessionId, resumed: !!o.resume });
       } else if (msg.type === "assistant") {
+        if (msg.message.model && msg.message.model !== "<synthetic>") model = msg.message.model;
         for (const b of msg.message.content) {
-          if (b.type === "text" && b.text.trim()) emit("agent_text", { text: cut(b.text, 300) });
+          if (b.type === "text" && b.text.trim())
+            emit("agent_text", { text: cut(b.text, 2000), model });
           else if (b.type === "tool_use")
             emit("tool_use", {
               tool: b.name,
-              summary: summarize((b.input ?? {}) as Record<string, unknown>),
+              model,
+              summary: summarize((b.input ?? {}) as Record<string, unknown>).replaceAll(
+                `${cwd}/`,
+                "",
+              ),
             });
         }
       } else if (msg.type === "result") {
@@ -338,6 +345,7 @@ export const runAgent: RunAgent = async <T = unknown>(
   try {
     emit("agent_end", {
       ok: result.ok,
+      model,
       costUsd: result.costUsd,
       tokens: result.tokens ?? ZERO_TOKENS,
       error: result.error,

@@ -173,6 +173,10 @@ describe("runAgent", () => {
       decisions.ask1 = await can("AskUserQuestion", { questions }, sig);
       decisions.ask2 = await can("AskUserQuestion", { questions }, sig);
       yield {
+        type: "assistant",
+        message: { model: "claude-x-1", content: [{ type: "text", text: "hi" }] },
+      } as unknown as SDKMessage;
+      yield {
         type: "result",
         subtype: "success",
         is_error: false,
@@ -248,8 +252,12 @@ describe("runAgent", () => {
     expect(events.find((e) => e.type === "tool_use")?.data).toEqual({
       tool: "Write",
       summary: "src/a.ts",
+      model: undefined, // no reply had named one yet
     });
-    expect(events.at(-1)).toMatchObject({ type: "agent_end", data: { ok: true, costUsd: 0.42 } });
+    expect(events.at(-1)).toMatchObject({
+      type: "agent_end",
+      data: { ok: true, costUsd: 0.42, model: "claude-x-1" },
+    });
 
     // locked-path hook
     const hook = seen!.hooks!.PreToolUse!.find((h) => h.matcher !== "Bash")!;

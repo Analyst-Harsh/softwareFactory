@@ -202,10 +202,10 @@ describe("agentBreakdown", () => {
 describe("breakdownTable", () => {
   it("AC-9: header, one row per agent, then total", () => {
     expect(breakdownTable(agentBreakdown(fixture()))).toEqual([
-      ["agent", "runs", "tokens in", "tokens out", "cost"],
-      ["planner", "1", "100", "50", "$0.50"],
-      ["builder", "2", "500", "100", "$2.00"],
-      ["total", "3", "600", "150", "$2.50"],
+      ["agent", "model", "runs", "tokens in", "tokens out", "cost"],
+      ["planner", "—", "1", "100", "50", "$0.50"],
+      ["builder", "—", "2", "500", "100", "$2.00"],
+      ["total", "", "3", "600", "150", "$2.50"],
     ]);
   });
 
@@ -213,7 +213,13 @@ describe("breakdownTable", () => {
     const table = breakdownTable(
       agentBreakdown(ev("agent_end", "planner", { tokens: tok(45249, 1000), costUsd: 1 })),
     );
-    expect(table[1]).toEqual(["planner", "1", "45.2k", "1.0k", "$1.00"]);
+    expect(table[1]).toEqual(["planner", "—", "1", "45.2k", "1.0k", "$1.00"]);
+  });
+
+  it("lists every exact model an agent used", () => {
+    const end = (model: string) => ev("agent_end", "planner", { model, costUsd: 1 });
+    const jsonl = [end("claude-a-1"), end("claude-a-1"), end("claude-a-2")].join("\n");
+    expect(breakdownTable(agentBreakdown(jsonl))[1]?.[1]).toBe("claude-a-1, claude-a-2");
   });
 });
 

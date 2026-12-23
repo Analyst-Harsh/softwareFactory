@@ -19,6 +19,7 @@ import {
 } from "./config.js";
 import { resumeRun, startRun } from "./engine.js";
 import { repoRootOf } from "./git.js";
+import { checkSdk } from "./sdkUpdate.js";
 import { errorLogPath, listRuns, loadState, readEvents } from "./state.js";
 import type { HumanIO, RunState } from "./types.js";
 import { createIO, type IOMode, startGui } from "./ui/index.js";
@@ -122,6 +123,8 @@ program
     const cwd = process.cwd();
     const root = repoRootOf(cwd) ?? resolve(cwd); // not a repo yet: the engine sets one up
     check(root, f.workflow);
+    const notice = await checkSdk();
+    if (notice) console.log(chalk.yellow(notice));
     const requirement = words.join(" ");
     const io = makeIO(root, f.workflow, requirement.slice(0, 60), f);
     await drive(io, () => startRun({ cwd, requirement, workflow: f.workflow }, { runAgent, io }));

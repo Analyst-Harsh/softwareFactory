@@ -154,9 +154,11 @@ describe("factory status CLI", () => {
       expect(r.stderr).not.toMatch(/warning/);
       const all = rows(r.stdout);
       const iRun = all.findIndex((c) => c[0] === id);
-      const iHead = all.findIndex((c) => c.join(" ") === "agent runs tokens in tokens out cost");
-      const iPlanner = all.findIndex((c) => c.join(" ") === "planner 1 100 50 $0.50");
-      const iBuilder = all.findIndex((c) => c.join(" ") === "builder 2 500 100 $2.00");
+      const iHead = all.findIndex(
+        (c) => c.join(" ") === "agent model runs tokens in tokens out cost",
+      );
+      const iPlanner = all.findIndex((c) => c.join(" ") === "planner — 1 100 50 $0.50");
+      const iBuilder = all.findIndex((c) => c.join(" ") === "builder — 2 500 100 $2.00");
       const iTotal = all.findIndex((c) => c.join(" ") === "total 3 600 150 $2.50");
       expect(iRun).toBeGreaterThan(-1);
       expect(iHead).toBeGreaterThan(iRun);
@@ -177,7 +179,7 @@ describe("factory status CLI", () => {
       expect(rows(listing.stdout).find((c) => c[0] === id)).toContain("—");
       const r = cli(tmp, "status", id);
       expect(r.status).toBe(0);
-      expect(rows(r.stdout).some((c) => c.join(" ") === "planner 1 0 0 $0.40")).toBe(true);
+      expect(rows(r.stdout).some((c) => c.join(" ") === "planner — 1 0 0 $0.40")).toBe(true);
     },
     TIMEOUT,
   );
@@ -199,8 +201,8 @@ describe("factory status CLI", () => {
       expect(r.status).toBe(0);
       expect(r.stderr).toContain("skipped 2");
       const all = rows(r.stdout).map((c) => c.join(" "));
-      expect(all).toContain("planner 1 100 50 $0.50");
-      expect(all).toContain("builder 1 200 80 $1.25");
+      expect(all).toContain("planner — 1 100 50 $0.50");
+      expect(all).toContain("builder — 1 200 80 $1.25");
       expect(all).toContain("total 2 300 130 $1.75");
     },
     TIMEOUT,

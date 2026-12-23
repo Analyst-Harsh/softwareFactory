@@ -10,6 +10,7 @@ export const ZERO_TOKENS: TokenUsage = Object.freeze({
 
 export interface AgentUsageRow {
   agent: string;
+  models: string[]; // exact versions
   runs: number;
   tokensIn: number;
   tokensOut: number;
@@ -83,16 +84,25 @@ export function agentBreakdown(jsonl: string): {
     const data = isObj(ev.data) ? ev.data : {};
     let row = byAgent.get(ev.agent);
     if (!row) {
-      row = { agent: ev.agent, runs: 0, tokensIn: 0, tokensOut: 0, costUsd: 0 };
+      row = { agent: ev.agent, models: [], runs: 0, tokensIn: 0, tokensOut: 0, costUsd: 0 };
       byAgent.set(ev.agent, row);
     }
     row.runs += 1;
+    if (typeof data.model === "string" && !row.models.includes(data.model))
+      row.models.push(data.model);
     row.tokensIn += tokensIn(data.tokens);
     row.tokensOut += tokensOut(data.tokens);
     row.costUsd += typeof data.costUsd === "number" ? data.costUsd : 0;
   }
   const rows = [...byAgent.values()];
-  const total: AgentUsageRow = { agent: "total", runs: 0, tokensIn: 0, tokensOut: 0, costUsd: 0 };
+  const total: AgentUsageRow = {
+    agent: "total",
+    models: [],
+    runs: 0,
+    tokensIn: 0,
+    tokensOut: 0,
+    costUsd: 0,
+  };
   for (const r of rows) {
     total.runs += r.runs;
     total.tokensIn += r.tokensIn;
@@ -105,12 +115,17 @@ export function agentBreakdown(jsonl: string): {
 export function breakdownTable(b: { rows: AgentUsageRow[]; total: AgentUsageRow }): string[][] {
   const fmt = (r: AgentUsageRow) => [
     r.agent,
+    r === b.total ? "" : r.models.join(", ") || NONE, // older runs did not record it
     String(r.runs),
     fmtTokens(r.tokensIn),
     fmtTokens(r.tokensOut),
     fmtCost(r.costUsd),
   ];
-  return [["agent", "runs", "tokens in", "tokens out", "cost"], ...b.rows.map(fmt), fmt(b.total)];
+  return [
+    ["agent", "model", "runs", "tokens in", "tokens out", "cost"],
+    ...b.rows.map(fmt),
+    fmt(b.total),
+  ];
 }
 
 export function runTokensCell(t?: unknown): string {

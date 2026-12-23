@@ -14,6 +14,7 @@ export interface PhaseView {
 export interface AgentView {
   name: string;
   role?: "elephant" | "goldfish";
+  model?: string; // exact id, known from its first reply
   status: "running" | "done" | "failed";
   activity: string;
   costUsd: number;
@@ -62,14 +63,17 @@ export function initialState(o: {
 const str = (v: unknown) => (v == null ? "" : String(v));
 const num = (v: unknown) => (typeof v === "number" ? v : undefined);
 
+/** Everything on one line, so the log can wrap it to the window. */
+const oneLine = (v: unknown) => str(v).replace(/\s+/g, " ").trim();
+
 /** One-line description of an event: [label, text]. Shared by the dashboard log and plain/answers output. */
 export function describe(e: FactoryEvent): [string, string] {
   const d = e.data ?? {};
   switch (e.type) {
     case "tool_use":
-      return [str(d.tool), str(d.summary)];
+      return [d.tool === "StructuredOutput" ? "answer" : str(d.tool), oneLine(d.summary)];
     case "agent_text":
-      return ["say", str(d.text).split("\n")[0]];
+      return ["say", oneLine(d.text)];
     case "agent_start":
       return ["start", ""];
     case "agent_end":
@@ -140,6 +144,7 @@ export function reduce(s: DashState, a: Action): DashState {
     const a: AgentView = {
       name: key,
       role: (d.role as AgentView["role"]) ?? prev?.role,
+      model: typeof d.model === "string" ? d.model : prev?.model,
       status: prev?.status ?? "running",
       activity: prev?.activity ?? "",
       costUsd: prev?.costUsd ?? 0,
@@ -167,6 +172,48 @@ export function reduce(s: DashState, a: Action): DashState {
   const [label, text] = describe(e);
   next.log = [...s.log, { ts: e.ts, agent: e.agent, label, text }].slice(-LOG_CAP);
   return next;
+}
+
+/** Terminal lines a text takes when wrapped at word breaks; words longer than a line are split. */
+export function wrappedLines(text: string, width: number): number {
+  let lines = 0;
+  for (const part of text.split("\n")) {
+    let used = 0;
+    lines++;
+    for (const word of part.split(" ")) {
+      if (used && used + 1 + word.length > width) {
+        lines++;
+        used = 0;
+      }
+      used += (used ? 1 : 0) + word.length;
+      if (used > width) {
+        lines += Math.ceil(used / width) - 1;
+        used = used % width || width;
+      }
+    }
+  }
+  return lines;
+}
+
+/** The newest log lines that fit in `rows` once wrapped. Only a line too tall on its own is shortened. */
+export function fitLog(log: LogLine[], width: number, rows: number): LogLine[] {
+  const out: LogLine[] = [];
+  let left = rows;
+  for (const l of [...log].reverse()) {
+    const need = wrappedLines(l.text, width);
+    if (need > left && out.length) break;
+    if (need > left) {
+      const more = " … (full text: events.jsonl)";
+      out.unshift({
+        ...l,
+        text: l.text.slice(0, Math.max(0, Math.floor(width * rows * 0.8) - more.length)) + more,
+      });
+      break;
+    }
+    out.unshift(l);
+    left -= need;
+  }
+  return out;
 }
 
 /** Running agents first, then most recently updated; capped. */

@@ -208,6 +208,9 @@ should fix, **P3** nit. Only P0 and P1 block.
 
 - **Change a model or budget:** put your own copy of the agent in `.claude/agents/` and edit its frontmatter, e.g. `model: claude-opus-5-5[1m]` on the
   planner for 1M context.
+- **Model versions:** `opus`, `sonnet` and `haiku` mean whatever the installed Agent SDK says, so updating the SDK is how
+  you get newer models. A run tells you when yours is about two weeks behind; it never updates by itself. `factory status <id>`
+  shows the exact version each agent used. To fix a version, write its full id.
 - **Change behavior:** edit the agent's prompt body. Project-wide rules belong in `CLAUDE.md`, which all
   agents read.
 - **Swap an agent:** write `.claude/agents/my-reviewer.md` and put `my-reviewer` in a workflow's
