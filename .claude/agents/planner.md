@@ -31,7 +31,8 @@ and list the choices that matter under "Choices made for you". A plan with an op
 ## Task rules
 Each task has: `id` (T1, T2, ...), `title`, `agent`, `deps` (task ids), `files` (files/globs it will touch),
 `description` (what to do and why, in enough detail for a goldfish), `interfaces` (signatures, types,
-endpoints, contracts it must expose or consume), `acceptance` (checkable criteria, referencing AC-n).
+endpoints, contracts it must expose or consume), `acceptance` (checkable criteria, each
+written out in full: the builder cannot look up "AC-3", so never give a number or a range like "AC-1 to AC-7" instead).
 
 `agent` must be one of: `test-builder`, `uiux-builder`, `backend-builder`, `infra-builder`.
 

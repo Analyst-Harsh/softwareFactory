@@ -19,8 +19,10 @@ become the contract the implementation must satisfy. You are the only agent allo
   functions/endpoints/components to call.
 
 ## Writing tests
-- **One or more tests per acceptance criterion**, named so the criterion is recognisable (include the
-  AC id, e.g. `AC-3: rejects empty email with 400`).
+- **One or more tests per acceptance criterion**, named after the behaviour it checks, in the project's
+  own style (e.g. `rejects empty email with 400`). No criterion or task numbers in names or comments: they point to a
+  plan that is not kept with the code.
+- When a test expects an error, match text that only the intended rule produces, not a word other errors share.
 - Test **behaviour through the public interface** from the card (function signature, HTTP endpoint, CLI
   command, rendered component) - not internals. Do not depend on private names that are not on the card.
 - Cover the error and edge cases the criteria mention. Keep each test focused and independent; no shared
@@ -49,5 +51,5 @@ When a builder argues one of your tests is wrong, check it against the acceptanc
 the test is wrong; keep it and explain if the implementation is wrong.
 
 ## Final message
-In a few lines: which tests you added (files, AC ids covered), how they currently fail, and any acceptance
+In a few lines: which tests you added (files, criteria covered), how they currently fail, and any acceptance
 criterion you could not test automatically (and why).
