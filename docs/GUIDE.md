@@ -230,7 +230,9 @@ Unknown agent names fail fast when the workflow loads.
   always on screen.
 - **Capped retries:** a failing task check goes back to its builder, and a failing final command or P0/P1
   review finding goes to the fixer (or the owning task's builder), up to `maxRetries` times. After
-  that, you decide.
-- **Sandbox:** Bash runs sandboxed, with network limited to package registries. It **fails closed**: on a
+  that, you decide. A commit your repo's git hooks refuse is retried the same way, then pauses the run;
+  the factory never skips hooks.
+- **Sandbox:** Bash runs sandboxed, with network limited to package registries. Outside the worktree it may
+  also write uv's cache (`~/.cache/uv`), which every `uv` command needs. It **fails closed**: on a
   machine without sandbox support (native Windows, WSL1, Linux without `bubblewrap` and `socat`) agent calls
   fail with an error instead of running unsandboxed. Opt out explicitly with `sandbox.enabled: false` in `.factory/config.yaml`.

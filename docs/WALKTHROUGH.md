@@ -179,7 +179,8 @@ for each task (safePoint before each):
    runAgent(builder, task card, lockedPaths)        // test-builder: no lock
    checks: agent ok? · revertLocked · taskCheck = only the task's own `check` (if any)
    fail → resume the same session with the command and output tail, up to maxRetries → then io.confirm (escalate)
-   git commitAll "factory(T7): …"; state.build.lastTaskCommit = HEAD
+   git commitAll "factory(T7): …"; refused by a git hook → same retries with its output, then pause
+   state.build.lastTaskCommit = HEAD
 final: finalCommands = build → lint → test once each, fixer loop if red (up to maxRetries) · reviewers on the full diff → fixer loop on P0/P1
 ```
 - Each task's `check` is chosen by the planner (scoped, cheap), shown at the plan gate as `Checks:` (`(no check)` if

@@ -906,6 +906,72 @@ describe("engine: per-task checks and final commands", () => {
     expect(t2Calls).toHaveLength(3);
   });
 
+  /** A pre-commit hook that refuses files containing BAD, like a repo's lint hook would. */
+  const refuseBad = (repo: string) =>
+    writeFileSync(
+      join(repo, ".git", "hooks", "pre-commit"),
+      "#!/bin/sh\n! git grep -q --cached BAD || { echo HOOK-OUT; exit 1; }\n",
+      { mode: 0o755 },
+    );
+
+  it("a commit refused by a git hook goes back to the same builder with the hook's output", async () => {
+    const repo = makeRepo();
+    refuseBad(repo);
+    const fake = fakeAgent({
+      "backend-builder": (o, n) => {
+        const id = taskIdOf(o);
+        if (id === "t2") write(o.cwd, "src/app.js", n === 1 ? "BAD\n" : "export {};\n");
+        if (id === "t3") write(o.cwd, "src/util.js", "export {};\n");
+      },
+    });
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fake.runAgent, io: fakeIO().io },
+    );
+    expect(s.status).toBe("done");
+    const second = fake.of("backend-builder")[1];
+    expect(second.resume).toBe("sess-backend-builder-1");
+    expect(second.prompt).toContain("HOOK-OUT");
+    expect(sh(repo, "show", `${s.branch}:src/app.js`)).toBe("export {};");
+  });
+
+  it.each([
+    ["on its own", {}],
+    ["after the user keeps a task whose check fails", { t2: "false" }],
+  ])("a commit that is always refused pauses the run: %s", async (_name, checks) => {
+    const repo = makeRepo();
+    refuseBad(repo);
+    const fake = fakeAgent({
+      planner: plannerOf(withChecks(checks as Record<string, string>)),
+      "backend-builder": (o) => write(o.cwd, "src/app.js", "BAD\n") as undefined,
+    });
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fake.runAgent, io: fakeIO({ confirm: true }).io },
+    );
+    expect(s.status).toBe("paused");
+    expect(fake.of("backend-builder")).toHaveLength(3); // 1 + maxRetries
+  });
+
+  it("a refused fix commit goes back to the fixer", async () => {
+    const repo = makeRepo();
+    setConfig(repo, 'commands: { build: "test -f fixed.txt", test: "true" }\n');
+    refuseBad(repo);
+    const fake = fakeAgent({
+      "backend-builder": (o) => {
+        const id = taskIdOf(o);
+        if (id) write(o.cwd, `src/${id}.js`, "export {};\n");
+        else write(o.cwd, "fixed.txt", o.prompt.includes("HOOK-OUT") ? "ok\n" : "BAD\n");
+      },
+    });
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fake.runAgent, io: fakeIO().io },
+    );
+    expect(s.status).toBe("done");
+    expect(sh(repo, "show", `${s.branch}:fixed.txt`)).toBe("ok");
+  });
+
   it("a check whose command is missing asks at once instead of retrying the builder", async () => {
     const run = async (confirm: boolean) => {
       const repo = makeRepo();

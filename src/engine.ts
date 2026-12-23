@@ -672,6 +672,15 @@ async function taskCheck(ctx: Ctx, task: Task, cwd: string, phase: string): Prom
   return r.code === 0 ? [] : [`check failed (\`${task.check}\`):\n${truncateTail(r.out)}`];
 }
 
+/** Commit everything. Returns git's message if it refuses, e.g. a pre-commit hook that found a lint error. */
+function tryCommit(cwd: string, message: string): string | undefined {
+  try {
+    git.commitAll(cwd, message);
+  } catch (e) {
+    return `git refused the commit:\n${truncateTail((e as Error).message)}`;
+  }
+}
+
 /** May this agent edit locked test paths? Its agent file's `canEditTests` wins; else the workflow's testBuilder. */
 const editsTests = (ctx: Ctx, phase: ImplementPhaseT, name: string) =>
   ctx.agents.get(name)?.canEditTests ?? name === phase.testBuilder;
@@ -694,6 +703,7 @@ async function runTask(
   planSummary: string,
 ): Promise<void> {
   const before = git.head(cwd);
+  const message = `factory(${task.id}): ${task.title}`;
   const files = task.files ?? [];
   const isTest = editsTests(ctx, phase, task.agent);
   // Unlock only the rules that the task explicitly lists files for; revertLocked still enforces per file.
@@ -725,6 +735,8 @@ async function runTask(
         );
     }
     reasons.push(...(await taskCheck(ctx, task, cwd, phase.id)));
+    const refused = reasons.length ? undefined : tryCommit(cwd, message);
+    if (refused) reasons.push(refused);
     if (!reasons.length) break;
     const reason = reasons.join("\n\n");
     if (attempt >= phase.maxRetries) {
@@ -735,10 +747,15 @@ async function runTask(
         data: { taskId: task.id, status: "failed", reason },
       });
       const first = reasons[0].split("\n")[0];
-      const keep = await ctx.deps.io.confirm(
-        `Task ${task.id} failed after ${phase.maxRetries} retries: ${first}. Keep its changes and continue?`,
-      );
-      if (!keep) throw new Paused(`task ${task.id} failed: ${first}`);
+      // Work that git refuses can't be kept: the next task would inherit it, or its worktree is deleted.
+      const keep =
+        !refused &&
+        (await ctx.deps.io.confirm(
+          `Task ${task.id} failed after ${phase.maxRetries} retries: ${first}. Keep its changes and continue?`,
+        ));
+      if (!keep) throw new Paused(`task ${task.id} failed: ${refused ?? first}`);
+      const refusedLate = tryCommit(cwd, message);
+      if (refusedLate) throw new Paused(`task ${task.id}: ${refusedLate}`);
       break;
     }
     emit(ctx, {
@@ -771,7 +788,6 @@ async function runTask(
       `⚠ ${task.id} ${task.agent} also changed (not in its task): ${outside.join(", ")}`,
     );
   }
-  git.commitAll(cwd, `factory(${task.id}): ${task.title}`);
   emit(ctx, {
     type: "task",
     phase: phase.id,
@@ -850,7 +866,7 @@ async function fix(
   const unlocked = editsTests(ctx, phase, agent);
   const o = { prompt, lockedPaths: unlocked ? [] : ctx.wf.lockedPaths };
   const resume = sessionKey ? ctx.state.sessions[sessionKey] : undefined;
-  const res = await call(ctx, phase.id, agent, { ...o, resume }, sessionKey);
+  let res = await call(ctx, phase.id, agent, { ...o, resume }, sessionKey);
   // ponytail: any failure of a resumed call retries fresh (covers sessions from parallel worktrees, which can't resume here)
   if (!res.ok && resume) {
     log(
@@ -858,14 +874,21 @@ async function fix(
       phase.id,
       `could not resume ${sessionKey} (${res.error ?? "error"}); fixing in a fresh session`,
     );
-    await call(ctx, phase.id, agent, o, sessionKey);
+    res = await call(ctx, phase.id, agent, o, sessionKey);
   }
-  if (!unlocked) {
-    const reverted = revertLocked(ctx, wt, before, []);
-    if (reverted.length)
-      log(ctx, phase.id, `reverted fixer changes to locked files: ${reverted.join(", ")}`);
+  for (let attempt = 0; ; attempt++) {
+    if (!unlocked) {
+      const reverted = revertLocked(ctx, wt, before, []);
+      if (reverted.length)
+        log(ctx, phase.id, `reverted fixer changes to locked files: ${reverted.join(", ")}`);
+    }
+    const refused = tryCommit(wt, message);
+    if (!refused) break;
+    if (attempt >= phase.maxRetries) throw new Paused(`${message}: ${refused}`);
+    log(ctx, phase.id, refused);
+    const retry = { ...o, prompt: P.retryPrompt(refused, unlocked), resume: res.sessionId };
+    res = await call(ctx, phase.id, agent, retry, sessionKey);
   }
-  git.commitAll(wt, message);
   if (ctx.state.build) ctx.state.build.lastTaskCommit = git.head(wt);
   save(ctx);
 }
