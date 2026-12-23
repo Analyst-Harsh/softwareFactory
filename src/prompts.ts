@@ -106,7 +106,7 @@ const findingLines = (fs: (Finding & { agent?: string })[]) =>
 // ---------- document phases ----------
 
 export function docPrompt(state: RunState, output: string, inputs: string[]): string {
-  return `${context(state, inputs)}\n\n# Your job\nWrite ${output} for this requirement.\n${DOC_OUTPUT}`;
+  return `${context(state, inputs)}\n\n# Your job\nWrite ${output} for this requirement.${limitText(output) && ` Keep it to ${limitText(output)}.`}\n${DOC_OUTPUT}`;
 }
 
 export function revisePrompt(notes: string): string {
@@ -119,13 +119,40 @@ export function revisePrompt(notes: string): string {
 export const PLAN_SECTIONS = [
   "In short",
   "How it fits together",
-  "What changes",
-  "Decisions for you",
+  "Choices made for you",
   "Steps",
+  "What changes",
   "Risks",
   "Not included",
   "Technical details",
 ];
+
+/** The most a document may run to, so the user can read it before approving. Other documents have no limit. */
+const LIMITS: Record<string, { lines: number; words: number }> = {
+  "overview.md": { lines: 70, words: 700 },
+  "plan.md": { lines: 100, words: 1000 },
+};
+
+const limitText = (doc: string) => {
+  const l = LIMITS[doc];
+  return l ? `at most ${l.lines} lines and ${l.words} words, tables and diagram included` : "";
+};
+
+/** Too long by more than 10%? A small overrun is not worth paying for a rewrite. */
+export function lengthProblems(doc: string, body: string): string[] {
+  const l = LIMITS[doc];
+  if (!l) return [];
+  const lines = body.trimEnd().split("\n").length;
+  const words = body.split(/\s+/).filter(Boolean).length;
+  if (lines <= l.lines * 1.1 && words <= l.words * 1.1) return [];
+  return [
+    `too long: ${lines} lines and ${words} words; the limit is ${l.lines} lines and ${l.words} words`,
+  ];
+}
+
+export function shortenPrompt(problems: string[]): string {
+  return `The document is ${problems.join("; ")}. Return the full document again within the limit. Cut repetition, detail that later steps work out anyway, and minor risks. Keep every decision.\n${DOC_OUTPUT}`;
+}
 
 /** What a plan's markdown lacks against the fixed format; [] if it follows it. */
 export function planFormatProblems(body: string): string[] {
@@ -134,22 +161,26 @@ export function planFormatProblems(body: string): string[] {
   if (!problems.length && at.some((pos, i) => i > 0 && pos < at[i - 1]))
     problems.push("sections are out of order");
   if (!/^```mermaid\s*$/m.test(body)) problems.push("no ```mermaid architecture diagram");
-  return problems;
+  return [...problems, ...lengthProblems("plan.md", body)];
 }
 
 export function planFormatPrompt(problems: string[]): string {
-  return `The plan does not follow the fixed format:\n${problems.map((p) => `- ${p}`).join("\n")}\n\nReturn the full plan again in that format. Keep its content, tasks and commands unchanged.\n${PLAN_OUTPUT}`;
+  return `The plan does not follow the fixed format:\n${problems.map((p) => `- ${p}`).join("\n")}\n\nReturn the full plan again in that format. Keep its decisions, tasks and commands unchanged; if it is too long, shorten the wording and leave detail to the task cards.\n${PLAN_OUTPUT}`;
 }
 
-const PLAN_FORMAT = `The user reads "body" to decide whether to approve, and may not know this code. Use exactly these "## " headings, in this order. Everything before "Technical details" is in plain English: short sentences, everyday words, no function names, and any needed technical term explained in a few words. Write "None." in a section with nothing to say.
-## In short — what we are building and why, in 3-5 sentences.
-## How it fits together — one \`\`\`mermaid flowchart of the parts involved, at most about 10 boxes, with "NEW" or "CHANGED" in the label of each part this plan touches. Quote every label, e.g. A["Order form - NEW"]. Then 1-3 sentences explaining it.
-## What changes — a table: file, new / changed / deleted, what it does in one plain sentence.
-## Decisions for you — choices the user should confirm, each with your recommendation and why. The plan assumes your recommendation.
+const PLAN_FORMAT = `The user reads "body" to decide whether to approve, and may not know this code. Use exactly these "## " headings, in this order. Everything before "Technical details" is in plain English: short sentences, everyday words, no function names, and any needed technical term explained in a few words. Write "None." in a section with nothing to say. The whole body is ${limitText("plan.md")}.
+## In short — what we are building and why, in 3-5 sentences, then what the user will have when it is done.
+## How it fits together — one \`\`\`mermaid flowchart of the parts involved, at most about 10 boxes, with "NEW" or "CHANGED" in the label of each part this plan touches. Quote every label, e.g. A["Order form - NEW"]. Connect every box; leave out docs, settings and lock files. Then 1-3 sentences explaining it.
+## Choices made for you — start with "Approving the plan accepts these. To change one, request changes." Then at most 5 bullets: what you chose and why, in one or two sentences, with the user's own answers marked "(you chose this)". Only settled choices that change what the user gets; never a question. Leave out details only a developer would notice.
 ## Steps — a table: task id, what it does in plain words, how it is checked.
+## What changes — a table: file, new / changed / deleted, what it does in one plain sentence. Put the test files of one folder in a single row.
 ## Risks — what could go wrong, how the user would notice, and what the plan does about it.
 ## Not included — what is deliberately left out.
-## Technical details — approach, signatures, test strategy, agents and deps per task, declined findings. For the reviewers.`;
+## Technical details — for the reviewers, in 30 lines at most: approach, main signatures, test strategy, declined findings. Do not repeat the task cards; reviewers see those too.`;
+
+/** Questions come before the plan, so an answer never means planning twice. */
+const PLAN_QUESTIONS = `Before you write the plan, decide whether you need the user. If a choice would change what they get, and neither the documents nor the code settle it, ask with AskUserQuestion: one batch of at most 3 questions, in plain words, your recommended option first with " (Recommended)" after its label. If they leave it to you, use your recommendation. Do not ask about technical details, or anything already answered. Usually there is nothing to ask.
+`;
 
 const PLAN_OUTPUT = `Return structured output: "summary" (5-10 lines), "body" (full plan markdown), "tasks" (ordered build tasks: id, title, agent, deps, files, description, interfaces?, check?, acceptance[]; the scaffold task first; acceptance tests by the test builder before the code that satisfies them), "declined" (review findings you deliberately did not apply, each with a reason; [] if none) and "commands" (install/build/lint/test: for an existing repo what its CI and manifests actually run, checking CI config first; for a new project what the scaffold will set up; omit a key the project has no step for).
 Also return "branch": a short name that says what this change delivers, as <type>/<topic> in lower case with dashes, e.g. "feat/csv-export" or "fix/login-timeout". Follow the project's documented branch convention if it has one; else the type is feat, fix, refactor, test, docs or chore. Keep it unchanged when you revise the plan.
@@ -161,7 +192,7 @@ export function planPrompt(state: RunState, inputs: string[], pinned: Commands =
   const pin = cmds.length
     ? `\n\n# Pinned commands (.factory/config.yaml)\nThese are fixed and are how this project runs its tools here:\n${cmds.map(([k, v]) => `- ${k}: \`${v}\``).join("\n")}\nWrite every task's "check" the same way (same runner and prefix, e.g. \`corepack pnpm …\` if the commands use it).`
     : "";
-  return `${context(state, inputs)}\n\n# Your job\nWrite the implementation plan and split it into small tasks a fresh builder can do from its task card alone.\n${PLAN_OUTPUT}${pin}`;
+  return `${context(state, inputs)}\n\n# Your job\nWrite the implementation plan and split it into small tasks a fresh builder can do from its task card alone.\n${PLAN_QUESTIONS}${PLAN_OUTPUT}${pin}`;
 }
 
 export function planFixPrompt(findings: (Finding & { agent?: string })[]): string {
@@ -169,11 +200,11 @@ export function planFixPrompt(findings: (Finding & { agent?: string })[]): strin
 }
 
 export function planNotesPrompt(notes: string): string {
-  return `The user requested changes to the plan:\n\n${notes}\n\nProduce the full revised plan.\n${PLAN_OUTPUT}`;
+  return `The user requested changes to the plan:\n\n${notes}\n\nProduce the full revised plan.\n${PLAN_QUESTIONS}${PLAN_OUTPUT}`;
 }
 
 export function planEditPrompt(edited: string): string {
-  return `The user edited the plan directly at the approval gate. The text below is the new source of truth. Regenerate the tasks (each with its check) and the commands to match it. Keep the user's text unless consistency requires a change, and mention any change in "summary". Produce the full plan.\n\n# Edited plan\n${edited}\n\n${PLAN_OUTPUT}`;
+  return `The user edited the plan directly at the approval gate. The text below is the new source of truth. Regenerate the tasks (each with its check) and the commands to match it. Keep the user's text unless consistency requires a change, and mention any change in "summary". Produce the full plan.\n\n# Edited plan\n${edited}\n\n${PLAN_QUESTIONS}${PLAN_OUTPUT}`;
 }
 
 export function planReviewPrompt(state: RunState, inputs: string[], plan: PlanOutput): string {
@@ -200,10 +231,17 @@ export function taskCard(
     .map(([k, v]) => `- ${k}: \`${v}\``)
     .join("\n");
   const check = task.check
-    ? `Verify your work only with: \`${task.check}\``
+    ? `Verify your work only with: \`${task.check}\`\n${WRONG_CHECK}`
     : "No check command: verify by reading your change.";
   return `# Task card\n\`\`\`json\n${JSON.stringify(task, null, 2)}\n\`\`\`\n\n# Plan summary\n${planSummary}\n\n# Check\n${check}\n\n# Project commands (run by the factory once at the end; do not run them yourself)\n${cmds || "(none configured)"}\n\n# Rules\n- Do only this task; stay within its files where possible.\n- Do not run the full build, lint or test suite.\n${tests}\n- Do not commit, merge or push; the factory commits for you.\n- Finish with a short summary of what you changed.`;
 }
+
+/** The planner writes checks without being able to run them, so one can be wrong. */
+const WRONG_CHECK = `If the check command itself is broken (e.g. an unknown or renamed option), do not work around it: end your final text with one line "CHECK: <corrected command>". Repair only the mistake; never make it check less. The user decides.`;
+
+/** The corrected check an agent suggests, if any. */
+export const suggestedCheck = (text: string): string | undefined =>
+  text.match(/^CHECK: *`?(.+?)`? *$/m)?.[1];
 
 /** Making a check pass by switching it off is not a fix. */
 const NO_SILENCING =
@@ -211,7 +249,7 @@ const NO_SILENCING =
 
 export function retryPrompt(failure: string, isTestBuilder = false, taskId?: string): string {
   const task = taskId ? `Task "id": "${taskId}"\n\n` : "";
-  return `${task}Your change did not pass the factory checks:\n\n${failure}\n\nFix it. ${NO_SILENCING}${isTestBuilder ? "" : " Do not modify locked test paths."}`;
+  return `${task}Your change did not pass the factory checks:\n\n${failure}\n\nFix it. ${NO_SILENCING} ${WRONG_CHECK}${isTestBuilder ? "" : " Do not modify locked test paths."}`;
 }
 
 export function testFixPrompt(files: string[], failure: string): string {

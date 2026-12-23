@@ -24,6 +24,7 @@ import type { HumanIO, RunState } from "./types.js";
 import { createIO, type IOMode, startGui } from "./ui/index.js";
 import {
   agentBreakdown,
+  branchLabel,
   breakdownTable,
   runTokensCell,
   summaryLines,
@@ -169,7 +170,7 @@ program
         money(r.costUsd),
         runTokensCell(r.tokens),
         r.note ?? "",
-        r.branch,
+        branchLabel(r),
         worktreeCell(r),
       ]),
     ];

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PLAN_SECTIONS, planFormatProblems } from "../src/prompts.js";
+import { lengthProblems, PLAN_SECTIONS, planFormatProblems } from "../src/prompts.js";
 import { errorEntry } from "../src/state.js";
 import type { FactoryEvent } from "../src/types.js";
 import { editorCommand } from "../src/ui/files.js";
@@ -9,6 +9,15 @@ const good = `${PLAN_SECTIONS.map((s) => `## ${s}\ntext`).join("\n\n")}\n\n\`\`\
 describe("plan format", () => {
   it("accepts every section in order with a diagram", () => {
     expect(planFormatProblems(good)).toEqual([]);
+  });
+
+  it("limits lines and words, with a little slack", () => {
+    expect(lengthProblems("plan.md", "x\n".repeat(105))).toEqual([]);
+    expect(lengthProblems("plan.md", "x\n".repeat(150))[0]).toMatch(/too long: 150 lines.*100/);
+    expect(lengthProblems("plan.md", "word ".repeat(1500))[0]).toMatch(/1500 words.*1000/);
+    expect(lengthProblems("overview.md", "x\n".repeat(100))).toHaveLength(1);
+    expect(lengthProblems("requirements.md", "x\n".repeat(900))).toEqual([]); // no limit set
+    expect(planFormatProblems(good + "x\n".repeat(150))).toHaveLength(1);
   });
 
   it("names what is missing or out of order", () => {

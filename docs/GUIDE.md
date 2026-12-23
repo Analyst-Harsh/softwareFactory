@@ -29,14 +29,24 @@ and a clickable path to the artifact:
 | `a` | Approve |
 | `q` | Save and quit. `factory resume` returns to this exact gate |
 
-**Plans always look the same:** In short, How it fits together (a diagram), What changes, Decisions for you, Steps,
+**How a plan gets approved:** the planner asks you first if something it can't look up would change what you get (one
+batch, at most 3 questions). It writes the plan, reviewers check the whole of it, then you approve, edit or request
+changes. Anything you change is planned and reviewed again before it comes back to you. A plan never contains open
+questions: "Choices made for you" lists what is already settled, and approving accepts it.
+
+**Plans always look the same:** In short, How it fits together (a diagram), Choices made for you, Steps, What changes,
 Risks, Not included, Technical details. Only the last section is technical. The factory checks this and sends a
-plan back to the planner once if a section or the diagram is missing. Diagrams are Mermaid: in VS Code open the
+plan back to the planner once if a section or the diagram is missing. Overviews are
+kept to 70 lines and 700 words, plans to 100 lines and 1,000 words; a longer one is sent back once to be shortened.
+Diagrams are Mermaid: in VS Code open the
 preview (`Cmd+Shift+V` / `Ctrl+Shift+V`) with a Mermaid extension installed.
 
 **Branch name:** the planner names the branch after the change (`feat/csv-export`, `fix/login-timeout`), following your
 project's convention if it documents one. The plan gate shows it. A run is on `factory/<id>` until the build
-starts, and stays there if the name can't be used. If the name is taken, the run id is added.
+starts (`factory status` marks it as temporary), and stays there if the name can't be used. If the name is taken, the run id is added.
+
+**Where a run starts:** from the branch you are on. If that branch has commits your main branch doesn't, the factory
+asks before building on top of them.
 
 Every revision is kept (`plan.v1.md`, `plan.v2.md`, …) in `.factory/runs/<id>/artifacts/`.
 
@@ -253,6 +263,8 @@ Unknown agent names fail fast when the workflow loads.
 - **Checks after review fixes:** the final commands run again after every round of review fixes, before the next review.
   If the builders changed nothing, you decide instead of paying for another review. A failure you accept isn't
   fixed again in that session.
+- **A wrong check:** the planner writes each task's check without running it, so it can be mistaken. A builder can
+  suggest a corrected command; you see both and decide. Retries also stop as soon as one changes nothing.
 - **A wrong test:** builders can't edit tests, so a mistake in one would block them. If a builder is out of retries,
   or a final command fails, and the failure names a test file, the factory asks whether the test builder may check it. Say yes only if the
   message points at the test itself. The test builder is told never to weaken a test, and its change is listed

@@ -122,6 +122,12 @@ export function tokenSummary(t?: unknown): string {
   return `${fmtTokens(tokensTotal(t))} (in ${fmtTokens(tokensIn(t))} / out ${fmtTokens(tokensOut(t))})`;
 }
 
+/** The run's branch; until the build starts it only has a temporary name. */
+export function branchLabel(s: RunState): string {
+  if (s.branch !== `factory/${s.id}` || s.build || s.status === "done") return s.branch;
+  return s.plannedBranch ? `${s.branch} → ${s.plannedBranch}` : `${s.branch} (temporary)`;
+}
+
 export function summaryLines(s: RunState): string[] {
   const open = s.openFindings ?? [];
   const notes = open.length ? ["  review notes (not fixed):", ...open.map((f) => `    ${f}`)] : [];
@@ -136,7 +142,7 @@ export function summaryLines(s: RunState): string[] {
       ...notes,
     ];
   }
-  return [`  branch:   ${s.branch}`, `  worktree: ${s.worktree}`, review, ...notes];
+  return [`  branch:   ${branchLabel(s)}`, `  worktree: ${s.worktree}`, review, ...notes];
 }
 
 export function worktreeCell(s: RunState): string {

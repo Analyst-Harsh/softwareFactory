@@ -4,6 +4,7 @@ import { fmtTokens, NONE } from "../src/ui/theme.js";
 import {
   addTokens,
   agentBreakdown,
+  branchLabel,
   breakdownTable,
   runTokensCell,
   summaryLines,
@@ -276,10 +277,19 @@ describe("run summary and worktree cell", () => {
 
   it("AC-4: paused run shows branch (not ready), worktree path and review line", () => {
     const lines = summaryLines(base({ status: "paused" }));
-    expect(lines).toContain("  branch:   factory/abc123");
+    expect(lines).toContain("  branch:   factory/abc123 (temporary)");
     expect(lines.join("\n")).not.toContain("ready to review");
     expect(lines).toContain(`  worktree: ${WT}`);
     expect(lines).toContain("  review:   git diff aaaaaaaaaaaa...factory/abc123");
+  });
+
+  it("branchLabel marks the name as temporary until the build starts", () => {
+    const label = (over: Partial<RunState>) => branchLabel(base({ status: "running", ...over }));
+    expect(label({})).toBe("factory/abc123 (temporary)");
+    expect(label({ plannedBranch: "feat/x" })).toBe("factory/abc123 → feat/x");
+    expect(label({ branch: "feat/x", plannedBranch: "feat/x" })).toBe("feat/x");
+    expect(label({ status: "done" })).toBe("factory/abc123");
+    expect(label({ build: { taskIndex: 0, lastTaskCommit: "a" } })).toBe("factory/abc123");
   });
 
   it("AC-5: worktreeCell is '(removed)' or the path", () => {

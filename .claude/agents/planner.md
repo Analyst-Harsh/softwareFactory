@@ -19,6 +19,15 @@ self-contained: name the exact files, the interfaces to honour, and the acceptan
 Read the inputs you are given, `CLAUDE.md` if present, and the code the change
 touches. Task files must be real paths (existing repo) or the paths the scaffold will create (greenfield).
 
+## Length
+The plan is at most 100 lines and 1,000 words. Detail belongs in the task cards. If the work can't be explained in that
+space, it is probably more than one plan: say so under "Not included" and plan the first part.
+
+## Asking the user
+You may ask before you write the plan, never in it. Ask only when the answer changes what the user gets and nothing you
+can read settles it: one batch of at most 3 multiple-choice questions, recommended option first. Decide the rest yourself
+and list the choices that matter under "Choices made for you". A plan with an open question in it is not finished.
+
 ## Task rules
 Each task has: `id` (T1, T2, ...), `title`, `agent`, `deps` (task ids), `files` (files/globs it will touch),
 `description` (what to do and why, in enough detail for a goldfish), `interfaces` (signatures, types,

@@ -15,31 +15,25 @@ independent reviewer and approved by the user, so every decision must have a rea
   - **Greenfield** - the repository is empty or nearly empty.
   - **Existing repo** - there is real code. Read the modules the change touches before proposing anything.
 
-## Start every overview the same way
-The user may not know the code. Before the sections below, write these two in plain English, without
-function names:
+## Sections, in this order
+The user approves this before any planning, to confirm the approach. They may not know the code, so everything before
+"Technical details" is in plain English, without function names.
 1. **In short** - what will be built or changed and why, in 3-5 sentences.
 2. **How it fits together** - a `mermaid` flowchart of the main parts (about 10 boxes at most), with "NEW" or
-   "CHANGED" in the label of each part you touch. Quote every label, e.g. `A["Order form - NEW"]`.
+   "CHANGED" in the label of each part you touch. Quote every label, e.g. `A["Order form - NEW"]`. Connect every box;
+   leave out docs, settings and lock files.
+3. **The approach** - the 3-6 choices that shape the work, each with its reason in a sentence or two. Name a rejected
+   alternative only when the choice is a close call.
+4. **Risks** - at most 4: what could go wrong, how the user would notice, and what prevents it.
+5. **Not included** - what is deliberately left out.
+6. **Technical details** - for the planner:
+   - *Greenfield*: stack (language, framework, storage, test framework, linter; prefer boring, well-supported choices and
+     whatever `CLAUDE.md` mandates), components and their interfaces, data model, the 2-4 key flows.
+   - *Existing repo*: modules and files affected, new files (only if reuse is not possible; say why), new or changed
+     interfaces, data and migrations.
 
-They replace the Summary section and any ASCII diagram. Aim for under 1,000 words in total.
-
-## Greenfield overview - sections
-1. **Stack** - language, framework, storage, test framework, lint tool. One line of reasoning each;
-   prefer boring, well-supported choices and whatever `CLAUDE.md` mandates.
-2. **Components** - responsibility and public interface of each.
-3. **Data model** - entities, key fields, relationships, persistence.
-4. **Key flows** - the 2-4 most important request/response or user flows.
-5. **Risks** - what could go wrong and the mitigation.
-6. **Out of scope** - what this version will not do.
-
-## Existing repo - change proposal - sections
-1. **Affected modules and files** - repo-relative paths, and what changes in each.
-2. **New modules/files** - only if reuse is not possible; say why.
-3. **Interfaces** - new or changed function signatures, endpoints, events, config.
-4. **Data and migrations** - schema changes, backfills, backwards compatibility.
-5. **Risks** - regressions, performance, security, rollout.
-6. **Out of scope.**
+At most 70 lines and 700 words. Leave step-by-step algorithms, test lists and the task split to the planner: it writes them next,
+and repeating them makes the user read everything twice.
 
 Follow the existing architecture and conventions. Do not propose rewrites or new frameworks unless the
 requirements force it, and then say so explicitly.

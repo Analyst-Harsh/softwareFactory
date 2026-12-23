@@ -139,6 +139,17 @@ export function isAncestor(root: string, ref: string, of = "HEAD"): boolean {
   return run(["merge-base", "--is-ancestor", ref, of], root).status === 0;
 }
 
+/** Where HEAD is, and how many commits it has that the repo's main branch does not. */
+export function startPoint(root: string): { branch: string; main?: string; ahead: number } {
+  const branch = git(["branch", "--show-current"], root) || "a detached commit";
+  const remote = run(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], root).stdout.trim();
+  const main = [remote.replace(/^origin\//, ""), "main", "master"].find(
+    (b) => b && branchExists(root, b),
+  );
+  if (!main || branch === main) return { branch, main, ahead: 0 };
+  return { branch, main, ahead: Number(git(["rev-list", "--count", `${main}..HEAD`], root)) };
+}
+
 /** Commits on `branch` that HEAD doesn't have; 0 if the branch is missing or on error. */
 export function commitsAhead(root: string, branch: string): number {
   const r = run(["rev-list", "--count", `HEAD..${branch}`], root);
@@ -179,6 +190,12 @@ export function commitAll(cwd: string, message: string): string {
   git(["add", "-A"], cwd);
   if (run(["diff", "--cached", "--quiet"], cwd).status !== 0) git(["commit", "-m", message], cwd);
   return head(cwd);
+}
+
+/** Fingerprint of everything in the working tree that git would commit. Stages it, as commitAll does. */
+export function snapshot(cwd: string): string {
+  git(["add", "-A"], cwd);
+  return git(["write-tree"], cwd);
 }
 
 export function resetHard(cwd: string, ref: string): void {

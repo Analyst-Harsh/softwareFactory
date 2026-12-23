@@ -98,6 +98,14 @@ export async function startRun(
     ))
   )
     throw new Error("aborted: uncommitted changes");
+  const from = git.startPoint(repoRoot);
+  if (
+    from.ahead &&
+    !(await deps.io.confirm(
+      `You are on ${from.branch}, which has ${from.ahead} commit(s) that ${from.main} does not. The run builds on top of them. Continue?`,
+    ))
+  )
+    throw new Error(`aborted: switch to ${from.main} to start from there`);
 
   const id = st.newRunId();
   const branch = `factory/${id}`;
@@ -126,6 +134,10 @@ export async function startRun(
   emitRaw(state, deps.io, {
     type: "run_start",
     data: { requirement: opts.requirement, workflow: opts.workflow, branch, worktree },
+  });
+  emitRaw(state, deps.io, {
+    type: "log",
+    data: { message: `starting from ${from.branch} (${baseRef.slice(0, 7)})` },
   });
   if (!["CLAUDE.md", "AGENTS.md"].some((f) => existsSync(join(repoRoot, f))))
     emitRaw(state, deps.io, {
@@ -382,7 +394,7 @@ async function agentPhase(ctx: Ctx, phase: AgentPhaseT, notes?: string): Promise
       ? P.revisePrompt(notes)
       : `${base}\n\n${P.revisePrompt(notes)}`
     : base;
-  const r = await call<DocOutput>(
+  let r = await call<DocOutput>(
     ctx,
     phase.id,
     phase.agent,
@@ -397,6 +409,14 @@ async function agentPhase(ctx: Ctx, phase: AgentPhaseT, notes?: string): Promise
   );
   if (!r.ok)
     throw new Error(`${phase.agent} failed in phase ${phase.id}: ${r.error ?? "unknown error"}`);
+  const long = P.lengthProblems(phase.output, r.output?.body ?? r.text);
+  if (long.length && r.sessionId) {
+    // Asked once, like a badly formatted plan: a long document is still usable.
+    log(ctx, phase.id, `${phase.output} sent back: ${long.join("; ")}`);
+    const o = { prompt: P.shortenPrompt(long), schema: P.DOC_SCHEMA, resume: r.sessionId };
+    const again = await call<DocOutput>(ctx, phase.id, phase.agent, o, phase.id);
+    if (again.ok && again.output) r = again;
+  }
   const body = r.output?.body ?? r.text;
   const summary = r.output?.summary ?? r.text.split("\n").slice(0, 5).join("\n");
   writeDoc(ctx, phase.output, body, summary);
@@ -490,16 +510,17 @@ async function elephant(
   phase: EgmPhaseT,
   prompt: string,
   resume?: string,
+  interactive = false, // may ask the user before writing the plan
 ): Promise<PlanOutput> {
-  const ask = (o: { prompt: string; resume?: string }) =>
+  const ask = (o: { prompt: string; resume?: string; interactive?: boolean }) =>
     call<PlanOutput>(
       ctx,
       phase.id,
       phase.elephant,
-      { ...o, schema: P.PLAN_SCHEMA },
+      { ...o, schema: P.PLAN_SCHEMA, maxQuestionRounds: 1 },
       `${phase.id}:elephant`,
     );
-  let r = await ask({ prompt, resume });
+  let r = await ask({ prompt, resume, interactive });
   const problems = r.ok && r.output ? P.planFormatProblems(r.output.body) : [];
   if (problems.length && r.sessionId) {
     // Asked once: a plan in the wrong shape is still usable, so it never blocks the run.
@@ -589,8 +610,15 @@ async function egmPhase(ctx: Ctx, phase: EgmPhaseT, revise?: string): Promise<vo
         phase,
         resume ? revise : `${P.planPrompt(ctx.state, phase.inputs, ctx.wf.commands)}\n\n${revise}`,
         resume,
+        true,
       )
-    : await elephant(ctx, phase, P.planPrompt(ctx.state, phase.inputs, ctx.wf.commands));
+    : await elephant(
+        ctx,
+        phase,
+        P.planPrompt(ctx.state, phase.inputs, ctx.wf.commands),
+        undefined,
+        true,
+      );
   const seen = new Set<string>();
   for (let round = 1; ; round++) {
     if (round > 1)
@@ -779,6 +807,25 @@ async function offerTestFix(
   return ok ? files : [];
 }
 
+/** An agent says the check itself is wrong: show the user both commands and use the new one on yes. */
+// ponytail: kept in memory only, so a resumed run asks again; save it to tasks.json if that annoys
+async function correctCheck(ctx: Ctx, phase: string, task: Task, text: string, failure: string) {
+  const check = P.suggestedCheck(text);
+  if (!check || !task.check || check === task.check) return false;
+  const hit = blockedCommand(check, blockedList());
+  if (hit) {
+    logProblem(ctx, phase, `${task.id}: suggested check not used, \`${hit}\` is blocked: ${check}`);
+    return false;
+  }
+  const ok = await confirm(
+    ctx,
+    phase,
+    `${task.agent} says the check for ${task.id} is wrong.\nNow: ${task.check}\nNew: ${check}\nIt fails with:\n${truncateTail(failure, 1200)}\nUse the new check?`,
+  );
+  if (ok) task.check = check;
+  return ok;
+}
+
 async function runTask(
   ctx: Ctx,
   phase: ImplementPhaseT,
@@ -808,6 +855,7 @@ async function runTask(
     { prompt: card, cwd, lockedPaths },
     `task:${task.id}`,
   );
+  let stuck = false; // the last retry changed nothing
   let offered = false;
   let testFixes: string[] = []; // locked tests the user let the test builder correct
   for (let attempt = 0; ; attempt++) {
@@ -825,17 +873,23 @@ async function runTask(
     if (refused) reasons.push(refused);
     if (!reasons.length) break;
     const reason = reasons.join("\n\n");
-    if (attempt >= phase.maxRetries && !isTest && !offered) {
+    if (res.ok && (await correctCheck(ctx, phase.id, task, res.text, reason))) {
+      attempt--; // not the builder's mistake
+      continue;
+    }
+    const giveUp = stuck || attempt >= phase.maxRetries;
+    if (giveUp && !isTest && !offered) {
       offered = true;
       testFixes = (await offerTestFix(ctx, phase.id, cwd, reason)) ?? [];
       if (testFixes.length) {
         logProblem(ctx, phase.id, `${task.id}: sent to ${phase.testBuilder}:\n${reason}`);
         const prompt = P.testFixPrompt(testFixes, truncateTail(reason));
         await call(ctx, phase.id, phase.testBuilder, { prompt, cwd, lockedPaths: [] });
+        stuck = false;
         continue; // check again
       }
     }
-    if (attempt >= phase.maxRetries) {
+    if (giveUp) {
       emit(ctx, {
         type: "task",
         phase: phase.id,
@@ -849,7 +903,7 @@ async function runTask(
         (await confirm(
           ctx,
           phase.id,
-          `Task ${task.id} failed after ${phase.maxRetries} retries: ${first}. Keep its changes and continue?`,
+          `Task ${task.id} still fails${stuck ? ", and its builder changed nothing in the last try" : ` after ${phase.maxRetries} retries`}:\n${truncateTail(reason, 1200)}\n${task.agent} says: ${truncateTail(res.text, 600)}\nKeep its changes and continue?`,
         ));
       if (!keep) throw new Paused(`task ${task.id} failed: ${refused ?? first}`);
       const refusedLate = tryCommit(cwd, message);
@@ -863,6 +917,7 @@ async function runTask(
       data: { taskId: task.id, status: "retry", attempt: attempt + 1, reason },
     });
     const retry = P.retryPrompt(truncateTail(reason), isTest, task.id);
+    const tree = git.snapshot(cwd);
     res = await call(
       ctx,
       phase.id,
@@ -875,6 +930,7 @@ async function runTask(
       },
       `task:${task.id}`,
     );
+    stuck = res.ok && !refused && git.snapshot(cwd) === tree;
   }
   // Warn (don't block) when a builder edits files its task didn't list: often fine (an import), worth a look.
   const outside = git.changedFiles(cwd, before).filter((f) => !inFiles(f, files));

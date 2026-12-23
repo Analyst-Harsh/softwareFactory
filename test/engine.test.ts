@@ -912,7 +912,10 @@ describe("engine: per-task checks and final commands", () => {
 
   it("AC-8: a check that never passes pauses the run after 1 + maxRetries builder calls", async () => {
     const repo = makeRepo();
-    const fake = fakeAgent({ planner: plannerOf(withChecks({ t2: "false" })) });
+    const fake = fakeAgent({
+      planner: plannerOf(withChecks({ t2: "false" })),
+      "backend-builder": (o, n) => write(o.cwd, "src/app.js", `// try ${n}\n`) as undefined,
+    });
     const s = await startRun(
       { cwd: repo, requirement: "x", workflow: "build" },
       { runAgent: fake.runAgent, io: fakeIO({ confirm: false }).io },
@@ -959,7 +962,7 @@ describe("engine: per-task checks and final commands", () => {
     refuseBad(repo);
     const fake = fakeAgent({
       planner: plannerOf(withChecks(checks as Record<string, string>)),
-      "backend-builder": (o) => write(o.cwd, "src/app.js", "BAD\n") as undefined,
+      "backend-builder": (o, n) => write(o.cwd, "src/app.js", `BAD ${n}\n`) as undefined,
     });
     const s = await startRun(
       { cwd: repo, requirement: "x", workflow: "build" },
@@ -1282,6 +1285,140 @@ describe("engine: per-task checks and final commands", () => {
       const r = await resumeRun(loadState(repo, s.id), { ...opts, io: fakeIO().io });
       expect(r.status).toBe("done");
       expect(r.branch).toBe("fix/todo");
+    });
+  });
+
+  it("the planner may ask while drafting; every draft is reviewed before the user sees it", async () => {
+    const order: string[] = [];
+    const fake = fakeAgent({
+      planner: (o) => {
+        order.push(`plan${o.interactive ? "+ask" : ""}`);
+        return { output: { summary: "s", body: "B", tasks: TASKS, declined: [] } };
+      },
+      "reviewer-a": (_o, n) => {
+        order.push("review");
+        return { output: n === 1 ? finding("gap") : { verdict: "pass", findings: [] } };
+      },
+    });
+    const { io } = fakeIO({
+      gates: [{ action: "changes", notes: "smaller" }, { action: "approve" }],
+      onGate: () => order.push("gate"),
+    });
+    await startRun(
+      { cwd: makeRepo(), requirement: "x", workflow: "plan" },
+      { runAgent: fake.runAgent, io },
+    );
+    // Reviewer findings are fixed without the user; the user's own notes may raise a new question.
+    expect(order).toEqual([
+      "plan+ask",
+      "review",
+      "plan",
+      "review",
+      "gate",
+      "plan+ask",
+      "review",
+      "gate",
+    ]);
+  });
+
+  describe("a check that is itself wrong", () => {
+    const start = async (says: string, answers: boolean[]) => {
+      const repo = makeRepo();
+      const fake = fakeAgent({
+        planner: plannerOf(withChecks({ t2: "echo OLD-RULE; false" })),
+        "backend-builder": (o) => {
+          const task = o.prompt.match(/"id": "(t\d)"/)?.[1];
+          write(o.cwd, task === "t3" ? "src/util.js" : "src/app.js", "export {};\n");
+          return { text: says };
+        },
+      });
+      const asked: string[] = [];
+      const { io } = fakeIO();
+      io.confirm = async (m) => answers[asked.push(m) - 1] ?? false;
+      const s = await startRun(
+        { cwd: repo, requirement: "x", workflow: "build" },
+        { runAgent: fake.runAgent, io },
+      );
+      const t2 = fake.of("backend-builder").filter((c) => c.prompt.includes('"id": "t2"'));
+      return { s, asked, t2 };
+    };
+
+    it("the builder's corrected check runs if the user agrees, without a retry", async () => {
+      const { s, asked, t2 } = await start("Tests are fine.\nCHECK: test -f src/app.js", [true]);
+      expect(s.status).toBe("done");
+      expect(asked).toHaveLength(1);
+      for (const part of ["echo OLD-RULE; false", "test -f src/app.js", "OLD-RULE\n"])
+        expect(asked[0]).toContain(part);
+      expect(t2).toHaveLength(1);
+    });
+
+    it("a refused or blocked correction is not run", async () => {
+      const no = await start("CHECK: test -f src/app.js", [false, false]);
+      expect(no.s.status).toBe("paused");
+      const blocked = await start("CHECK: kubectl delete pod x", [false]);
+      expect(blocked.asked).toHaveLength(1);
+      expect(blocked.asked[0]).toContain("Keep its changes");
+    });
+
+    it("a retry that changes nothing ends the retries, and the question says why", async () => {
+      const { s, asked, t2 } = await start("NOTHING-TO-FIX", [true]);
+      expect(s.status).toBe("done");
+      expect(t2).toHaveLength(2); // first try and one retry; maxRetries is 2
+      expect(asked[0]).toContain("OLD-RULE");
+      expect(asked[0]).toContain("NOTHING-TO-FIX");
+    });
+  });
+
+  it("an overview that is too long is sent back once to be shortened", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent({
+      architect: (_o, n) => ({
+        output: { summary: "s", body: n === 1 ? "line\n".repeat(200) : "# Short" },
+      }),
+    });
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "overview" },
+      { runAgent: fake.runAgent, io: fakeIO().io },
+    );
+    expect(fake.of("architect")).toHaveLength(2);
+    expect(fake.of("architect")[1].prompt).toContain("too long");
+    expect(fake.of("architect")[1].resume).toBe("sess-architect-1");
+    expect(readArtifact(s, "overview.md")).toBe("# Short");
+  });
+
+  describe("where a run starts", () => {
+    const start = async (repo: string, confirm = true) => {
+      const asked: string[] = [];
+      const { io } = fakeIO();
+      io.confirm = async (m) => asked.push(m) > 0 && confirm;
+      const run = startRun(
+        { cwd: repo, requirement: "x", workflow: "plan" },
+        { runAgent: fakeAgent().runAgent, io },
+      );
+      return { run, asked };
+    };
+    const onBranch = (commits: number) => {
+      const repo = makeRepo();
+      sh(repo, "switch", "-q", "-c", "old-work");
+      for (let i = 0; i < commits; i++) sh(repo, "commit", "-q", "--allow-empty", "-m", `c${i}`);
+      return repo;
+    };
+
+    it("asks first when the branch has commits that main does not", async () => {
+      const yes = await start(onBranch(2));
+      expect((await yes.run).status).toBe("done");
+      expect(yes.asked[0]).toMatch(/old-work.*2 commit.*main/);
+      const no = await start(onBranch(2), false);
+      await expect(no.run).rejects.toThrow("aborted");
+    });
+
+    it("says where it starts and asks nothing on main or a branch level with it", async () => {
+      for (const repo of [makeRepo(), onBranch(0)]) {
+        const { run, asked } = await start(repo);
+        const s = await run;
+        expect(asked).toEqual([]);
+        expect(eventsOf(repo, s.id)).toMatch(/starting from (main|old-work)/);
+      }
     });
   });
 

@@ -163,7 +163,7 @@ Builders get a **goldfish task card** (`taskCard`): only their task, the plan su
 
 ### 5.3 Elephant-Goldfish planning (`egmPhase`)
 ```
-round 1: planner (Elephant, session kept) → plan.vN.md + tasks.json
+round 1: planner (Elephant, session kept) → may ask the user once (AskUserQuestion) → plan.vN.md + tasks.json
 loop:    goldfish reviewers in parallel, FRESH query() each, see only docs + plan
          blocking = P0/P1 findings
          none → pass
@@ -179,7 +179,8 @@ for each task (safePoint before each):
    before = HEAD
    runAgent(builder, task card, lockedPaths)        // test-builder: no lock
    checks: agent ok? · revertLocked · taskCheck = only the task's own `check` (if any)
-   fail → resume the same session with the command and output tail, up to maxRetries → failure names a locked test?
+   fail → resume the same session with the command and output tail, up to maxRetries (stops early if a retry changed nothing;
+          correctCheck offers the user a repaired check) → failure names a locked test?
           offerTestFix asks to let the test builder correct it (once) → then io.confirm (escalate)
    git commitAll "factory(T7): …"; refused by a git hook → same retries with its output, then pause
    state.build.lastTaskCommit = HEAD
