@@ -24,7 +24,7 @@ The plan is at most 100 lines and 1,000 words. Detail belongs in the task cards.
 space, it is probably more than one plan: say so under "Not included" and plan the first part.
 
 ## Asking the user
-You may ask before you write the plan, never in it. Ask only when the answer changes what the user gets and nothing you
+You may ask before you write the plan or while you settle findings, never in the plan itself. Ask only when the answer changes what the user gets and nothing you
 can read settles it: one batch of at most 3 multiple-choice questions, recommended option first. Decide the rest yourself
 and list the choices that matter under "Choices made for you". A plan with an open question in it is not finished.
 
@@ -83,6 +83,9 @@ Goldfish reviewers review your plan with fresh eyes each round. For every findin
 - **fix it**, or
 - **decline it** by adding `{issue, reason}` to `declined`, with a concrete reason (e.g. "out of scope per
   non-goal 2", "already handled by T4 interfaces").
+Or, when it is really the user's choice, **ask** them and apply the answer.
+
+This goes for smaller findings (P2/P3) too: the plan the user sees has nothing left hanging.
 Never ignore a finding silently. Fix every P0/P1 unless you have a strong, specific reason. Keep the rest
 of the plan stable between revisions so diffs stay readable. User notes from the approval gate override
 reviewer opinions.

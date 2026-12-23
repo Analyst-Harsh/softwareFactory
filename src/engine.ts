@@ -1,6 +1,7 @@
 import { copyFileSync, existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import {
   type AgentResult,
   blockedCommand,
@@ -529,8 +530,16 @@ async function elephant(
   if (problems.length && r.sessionId) {
     // Asked once: a plan in the wrong shape is still usable, so it never blocks the run.
     log(ctx, phase.id, `plan sent back for its format: ${problems.join("; ")}`);
-    const again = await ask({ prompt: P.planFormatPrompt(problems), resume: r.sessionId });
-    if (again.ok && again.output) r = again;
+    // Only the text comes back: rewriting every task card too would cost far more.
+    const again = await call<{ summary: string; body: string }>(
+      ctx,
+      phase.id,
+      phase.elephant,
+      { prompt: P.planFormatPrompt(problems), resume: r.sessionId, schema: P.DOC_SCHEMA },
+      `${phase.id}:elephant`,
+    );
+    if (again.ok && again.output)
+      r = { ...r, output: { ...r.output, ...again.output } as PlanOutput };
   }
   if (!r.ok || !r.output)
     throw new Error(
@@ -646,6 +655,15 @@ async function egmPhase(ctx: Ctx, phase: EgmPhaseT, revise?: string): Promise<vo
       latest.set(r, statuses[i]);
     });
     reviewers = reviewers.filter((_, i) => !passed[i]);
+    const repeated = blocking.some((f) => seen.has(normIssue(f.issue)));
+    for (const f of blocking) seen.add(normIssue(f.issue));
+    const stop = !blocking.length || round >= phase.maxRounds || repeated;
+    if (stop && all.length) {
+      safePoint(ctx);
+      log(ctx, phase.id, `the planner settles the last ${all.length} finding(s)`);
+      const session = ctx.state.sessions[key];
+      plan = await elephant(ctx, phase, P.planSettlePrompt(all), session, true);
+    }
     const details = [
       ...latest.values(),
       `Tasks: ${plan.tasks.length} · declined findings: ${plan.declined.length}`,
@@ -660,14 +678,13 @@ async function egmPhase(ctx: Ctx, phase: EgmPhaseT, revise?: string): Promise<vo
         `  ${t.id}: ${t.check ?? "(no check)"}`,
         ...(t.typeCheck ? [`  ${t.id}, once the code is done: ${t.typeCheck}`] : []),
       ]),
+      ...(plan.declined.length ? ["Turned down by the planner:"] : []),
+      ...plan.declined.map((d) => `  ${d.issue} (why: ${d.reason})`),
     ];
-    const repeated = blocking.some((f) => seen.has(normIssue(f.issue)));
-    for (const f of blocking) seen.add(normIssue(f.issue));
-    const stop = !blocking.length || round >= phase.maxRounds || repeated;
     if (blocking.length && stop) {
       details.push(
         `Stopped after round ${round}: ${repeated ? "a finding repeated" : "max rounds reached"}`,
-        "Open findings:",
+        "The planner answered these last, and no reviewer has checked the answer:",
         ...blocking.map(findingLine),
       );
       log(ctx, phase.id, `EGM stopped with ${blocking.length} open finding(s)`);
@@ -684,6 +701,7 @@ async function egmPhase(ctx: Ctx, phase: EgmPhaseT, revise?: string): Promise<vo
         all.filter((f) => !blocking.includes(f)),
       ),
       ctx.state.sessions[key],
+      true,
     );
   }
 }
@@ -1032,6 +1050,27 @@ export function ownerOf(file: string | undefined, tasks: Task[]): Task | undefin
   return [...tasks].reverse().find((t) => inFiles(path, t.files));
 }
 
+/** The builder for a failed command: owner of a file its output names, else of a neighbour, else the fixer. */
+export function builderFor(
+  output: string,
+  changed: string[],
+  tasks: Task[],
+  phase: Pick<ImplementPhaseT, "fixer" | "testBuilder">,
+): string {
+  // Commands may print paths from a subfolder, so match the end of the path.
+  const named = (stripVTControlCharacters(output).match(/[\w@./-]+\.\w+/g) ?? []).map((p) =>
+    p.replace(/^(\.{1,2}\/)+/, ""),
+  );
+  const files = changed.filter((f) => named.some((p) => f === p || f.endsWith(`/${p}`)));
+  const code = tasks.filter((t) => t.agent !== phase.testBuilder);
+  const top = (f: string) => f.split("/")[0];
+  const owner =
+    files.map((f) => ownerOf(f, code)).find(Boolean) ??
+    // e.g. only a test is named: whoever built that part of the repo
+    code.findLast((t) => t.files.some((f) => files.some((g) => top(f) === top(g))));
+  return owner?.agent ?? phase.fixer;
+}
+
 async function fix(
   ctx: Ctx,
   phase: ImplementPhaseT,
@@ -1084,8 +1123,11 @@ async function checkTestTypes(ctx: Ctx, phase: ImplementPhaseT, tasks: Task[]): 
     if (!cmd) continue;
     if (ctx.needsInstall?.has(wt)) await install(ctx, wt, phase.id);
     let r = await runCmd(cmd, wt);
-    for (const agent of [phase.testBuilder, phase.fixer]) {
+    for (const first of [true, false]) {
       if (r.code === 0) break;
+      const agent = first
+        ? phase.testBuilder
+        : builderFor(r.out, git.changedFiles(wt, ctx.state.baseRef), tasks, phase);
       const out = truncateTail(r.out);
       logProblem(
         ctx,
@@ -1093,10 +1135,9 @@ async function checkTestTypes(ctx: Ctx, phase: ImplementPhaseT, tasks: Task[]): 
         `types of ${t.id}'s tests fail (\`${cmd}\`), sent to ${agent}:\n${out}`,
       );
       safePoint(ctx);
-      const prompt =
-        agent === phase.testBuilder
-          ? P.typeFixPrompt(t.files, cmd, out)
-          : P.commandFixPrompt("type check", cmd, out);
+      const prompt = first
+        ? P.typeFixPrompt(t.files, cmd, out)
+        : P.commandFixPrompt("type check", cmd, out);
       await fix(ctx, phase, agent, prompt, `factory: fix types for ${t.id} (${agent})`);
       r = await runCmd(cmd, wt);
     }
@@ -1110,7 +1151,7 @@ async function checkTestTypes(ctx: Ctx, phase: ImplementPhaseT, tasks: Task[]): 
 }
 
 /** Run build → lint → test once each; a failing one goes to the fixer, then reruns only that command. */
-async function finalCommands(ctx: Ctx, phase: ImplementPhaseT): Promise<string[]> {
+async function finalCommands(ctx: Ctx, phase: ImplementPhaseT, tasks: Task[]): Promise<string[]> {
   const wt = ctx.state.worktree;
   const passed: string[] = [];
   // e.g. a new project whose tasks had no checks: deps were never installed
@@ -1141,7 +1182,8 @@ async function finalCommands(ctx: Ctx, phase: ImplementPhaseT): Promise<string[]
       } else if (fixes < phase.maxRetries) {
         fixes++;
         const prompt = P.commandFixPrompt(name, cmd, truncateTail(r.out));
-        await fix(ctx, phase, phase.fixer, prompt, `factory: fix ${name} (attempt ${fixes})`);
+        const agent = builderFor(r.out, git.changedFiles(wt, ctx.state.baseRef), tasks, phase);
+        await fix(ctx, phase, agent, prompt, `factory: fix ${name} (attempt ${fixes})`);
       } else {
         const msg = `${name} still fails after ${phase.maxRetries} fix attempts. Continue anyway?`;
         if (!(await confirm(ctx, phase.id, msg))) throw new Paused(`final ${name} failing`);
@@ -1211,7 +1253,7 @@ async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
   }
 
   await checkTestTypes(ctx, phase, tasks);
-  let passed = await finalCommands(ctx, phase);
+  let passed = await finalCommands(ctx, phase, tasks);
 
   if (!phase.reviewers.length) return;
   for (let round = 0; ; round++) {
@@ -1257,6 +1299,6 @@ async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
       if (await confirm(ctx, phase.id, msg)) return;
       throw new Paused("blocking review findings");
     }
-    passed = await finalCommands(ctx, phase); // a fix can break what passed before
+    passed = await finalCommands(ctx, phase, tasks); // a fix can break what passed before
   }
 }

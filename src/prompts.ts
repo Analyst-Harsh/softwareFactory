@@ -143,6 +143,7 @@ export const PLAN_SECTIONS = [
 
 /** The most a document may run to, so the user can read it before approving. Other documents have no limit. */
 const LIMITS: Record<string, { lines: number; words: number }> = {
+  "requirements.md": { lines: 100, words: 1200 },
   "overview.md": { lines: 70, words: 700 },
   "plan.md": { lines: 100, words: 1000 },
 };
@@ -179,7 +180,7 @@ export function planFormatProblems(body: string): string[] {
 }
 
 export function planFormatPrompt(problems: string[]): string {
-  return `The plan does not follow the fixed format:\n${problems.map((p) => `- ${p}`).join("\n")}\n\nReturn the full plan again in that format. Keep its decisions, tasks and commands unchanged; if it is too long, shorten the wording and leave detail to the task cards.\n${PLAN_OUTPUT}`;
+  return `The plan does not follow the fixed format:\n${problems.map((p) => `- ${p}`).join("\n")}\n\nReturn only "summary" and the full corrected "body". The tasks and commands stay as they are, so keep every decision; if it is too long, shorten the wording and leave detail to the task cards.\n\n${PLAN_FORMAT}`;
 }
 
 const PLAN_FORMAT = `The user reads "body" to decide whether to approve, and may not know this code. Use exactly these "## " headings, in this order. Everything before "Technical details" is in plain English: short sentences, everyday words, no function names, and any needed technical term explained in a few words. Write "None." in a section with nothing to say. The whole body is ${limitText("plan.md")}.
@@ -195,6 +196,9 @@ const PLAN_FORMAT = `The user reads "body" to decide whether to approve, and may
 /** Questions come before the plan, so an answer never means planning twice. */
 const PLAN_QUESTIONS = `Before you write the plan, decide whether you need the user. If a choice would change what they get, and neither the documents nor the code settle it, ask with AskUserQuestion: one batch of at most 3 questions, in plain words, your recommended option first with " (Recommended)" after its label. If they leave it to you, use your recommendation. Do not ask about technical details, or anything already answered. Usually there is nothing to ask.
 `;
+
+const ASK_IF_USERS_CHOICE =
+  "If settling one is really the user's choice, because it changes what they get, ask with AskUserQuestion: one batch of at most 3 questions, in plain words, recommended option first. Otherwise decide yourself.";
 
 const PLAN_OUTPUT = `Return structured output: "summary" (5-10 lines), "body" (full plan markdown), "tasks" (ordered build tasks: id, title, agent, deps, files, description, interfaces?, check?, typeCheck?, acceptance[]; the scaffold task first; acceptance tests by the test builder before the code that satisfies them), "declined" (review findings you deliberately did not apply, each with a reason; [] if none) and "commands" (install/build/lint/test: for an existing repo what its CI and manifests actually run, checking CI config first; for a new project what the scaffold will set up; omit a key the project has no step for).
 Also return "branch": a short name that says what this change delivers, as <type>/<topic> in lower case with dashes, e.g. "feat/csv-export" or "fix/login-timeout". Follow the project's documented branch convention if it has one; else the type is feat, fix, refactor, test, docs or chore. Keep it unchanged when you revise the plan.
@@ -225,7 +229,12 @@ export function planFixPrompt(
   const also = minor.length
     ? `\n\nThey also noted these smaller points:\n${findingLines(minor)}`
     : "";
-  return `Independent reviewers raised these blocking findings:\n${findingLines(findings)}${also}\n\nFix each one in the plan and its task cards, or decline it with a reason in "declined". Produce the full revised plan.\n${PLAN_OUTPUT}`;
+  return `Independent reviewers raised these blocking findings:\n${findingLines(findings)}${also}\n\nFix each one in the plan and its task cards, or decline it with a reason in "declined". ${ASK_IF_USERS_CHOICE} Produce the full revised plan.\n${PLAN_OUTPUT}`;
+}
+
+/** The last revision: the user gets a plan with nothing left hanging. */
+export function planSettlePrompt(findings: (Finding & { agent?: string })[]): string {
+  return `The reviews are over; the user sees your next version. Settle every remaining point:\n${findingLines(findings)}\n\nFor each one, make the smallest fix in the plan and the task cards it affects, or decline it with a reason in "declined" if it is wrong or out of scope. ${ASK_IF_USERS_CHOICE} Change nothing else, and never undo what the user wrote or asked for. Keep earlier entries in "declined". List a choice that changes what the user gets under "Choices made for you". Produce the full plan.\n${PLAN_OUTPUT}`;
 }
 
 export function planNotesPrompt(notes: string): string {

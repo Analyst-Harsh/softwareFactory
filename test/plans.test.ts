@@ -16,7 +16,8 @@ describe("plan format", () => {
     expect(lengthProblems("plan.md", "x\n".repeat(150))[0]).toMatch(/too long: 150 lines.*100/);
     expect(lengthProblems("plan.md", "word ".repeat(1500))[0]).toMatch(/1500 words.*1000/);
     expect(lengthProblems("overview.md", "x\n".repeat(100))).toHaveLength(1);
-    expect(lengthProblems("requirements.md", "x\n".repeat(900))).toEqual([]); // no limit set
+    expect(lengthProblems("requirements.md", "word ".repeat(2000))).toHaveLength(1);
+    expect(lengthProblems("notes.md", "x\n".repeat(900))).toEqual([]); // no limit set
     expect(planFormatProblems(good + "x\n".repeat(150))).toHaveLength(1);
   });
 

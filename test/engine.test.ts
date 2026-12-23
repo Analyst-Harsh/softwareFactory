@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentResult, RunAgent, RunAgentOptions } from "../src/agent.js";
-import { ownerOf, resumeRun, startRun, topoSort } from "../src/engine.js";
+import { builderFor, ownerOf, resumeRun, startRun, topoSort } from "../src/engine.js";
 import { PLAN_SECTIONS } from "../src/prompts.js";
 import { loadState, readArtifact, saveState } from "../src/state.js";
 import type {
@@ -294,7 +294,7 @@ describe("engine", () => {
     expect(planner[1].prompt).toContain("Missing auth");
     expect(fake.of("reviewer-a").every((c) => c.resume === undefined)).toBe(true);
     expect(gates[0].revision).toBe(2);
-    expect(gates[0].details?.some((l) => l.startsWith("Open findings"))).toBe(false);
+    expect(gates[0].details?.some((l) => l.startsWith("The planner answered"))).toBe(false);
   });
 
   it("EGM: a reviewer that passed is not run again, and the planner also gets the smaller findings", async () => {
@@ -342,7 +342,40 @@ describe("engine", () => {
     expect(fake.of("code-reviewer")[0].prompt).toMatch(/already passed[^\n]*\n- build: `true`/);
   });
 
-  it("EGM: a repeated finding stops early and shows open findings at the gate", async () => {
+  it("EGM: smaller findings are settled in the presented plan, with a chance to ask the user", async () => {
+    const plan = (body: string, declined: PlanOutput["declined"] = []) => ({
+      output: { summary: body, body, tasks: TASKS, declined },
+    });
+    const fake = fakeAgent({
+      planner: (_o, n) =>
+        n === 1 ? plan("FIRST") : plan("SETTLED", [{ issue: "MINOR-B", reason: "NOT-NEEDED" }]),
+      "reviewer-a": () => ({
+        output: { verdict: "pass", findings: [{ severity: "P2", issue: "MINOR-A" }] },
+      }),
+    });
+    const { io, gates } = fakeIO();
+    await startRun(
+      { cwd: makeRepo(), requirement: "x", workflow: "plan" },
+      { runAgent: fake.runAgent, io },
+    );
+    expect(fake.of("planner")).toHaveLength(2);
+    expect(fake.of("planner")[1]).toMatchObject({ interactive: true });
+    expect(fake.of("planner")[1].prompt).toContain("MINOR-A");
+    expect(fake.of("reviewer-a")).toHaveLength(1); // no extra review round
+    expect(gates[0].summary).toContain("SETTLED");
+    expect(gates[0].details?.join("\n")).toMatch(/MINOR-B[^\n]*NOT-NEEDED/);
+  });
+
+  it("EGM: a plan without findings costs no extra planner call", async () => {
+    const fake = fakeAgent();
+    await startRun(
+      { cwd: makeRepo(), requirement: "x", workflow: "plan" },
+      { runAgent: fake.runAgent, io: fakeIO().io },
+    );
+    expect(fake.of("planner")).toHaveLength(1);
+  });
+
+  it("EGM: a repeated finding stops early and is shown at the gate as not rechecked", async () => {
     const repo = makeRepo();
     const fake = fakeAgent({ "reviewer-a": () => ({ output: finding("Missing   AUTH") }) });
     const { io, gates } = fakeIO();
@@ -352,8 +385,10 @@ describe("engine", () => {
     );
     expect(s.status).toBe("done");
     expect(fake.of("reviewer-a")).toHaveLength(2); // stopped in round 2, not maxRounds 3
-    expect(s.artifacts["plan.md"]).toBe(2);
-    expect(gates[0].details).toContain("Open findings:");
+    expect(s.artifacts["plan.md"]).toBe(3); // the last one settles what is left
+    expect(gates[0].details).toContain(
+      "The planner answered these last, and no reviewer has checked the answer:",
+    );
     expect(gates[0].details).toContain("P1 reviewer-a: Missing   AUTH (plan.md)");
     expect(s.gateDetails["plan.md"].some((l) => l.includes("finding repeated"))).toBe(true);
   });
@@ -1393,7 +1428,7 @@ describe("engine: per-task checks and final commands", () => {
     });
   });
 
-  it("the planner may ask while drafting; every draft is reviewed before the user sees it", async () => {
+  it("the planner may ask while drafting and while fixing findings, before the user sees the plan", async () => {
     const order: string[] = [];
     const fake = fakeAgent({
       planner: (o) => {
@@ -1413,11 +1448,10 @@ describe("engine: per-task checks and final commands", () => {
       { cwd: makeRepo(), requirement: "x", workflow: "plan" },
       { runAgent: fake.runAgent, io },
     );
-    // Reviewer findings are fixed without the user; the user's own notes may raise a new question.
     expect(order).toEqual([
       "plan+ask",
       "review",
-      "plan",
+      "plan+ask",
       "review",
       "gate",
       "plan+ask",
@@ -1617,6 +1651,53 @@ describe("engine: per-task checks and final commands", () => {
       expect(text).toContain("P2 code-reviewer: LEFT-OVER");
       expect(text).not.toContain("minor-first");
     });
+  });
+
+  it("builderFor: file owner, else a neighbour in the same part of the repo, else the fixer", () => {
+    const task = (agent: string, ...files: string[]) => ({ ...TASKS[0], agent, files });
+    const tasks = [
+      task("test-builder", "api/tests/test_a.py", "web/src/cart.test.ts"),
+      task("uiux-builder", "web/src/cart.ts"),
+      task("backend-builder", "api/a.py"),
+    ];
+    const changed = tasks.flatMap((t) => t.files);
+    const phase = { fixer: "infra-builder", testBuilder: "test-builder" };
+    const who = (out: string) => builderFor(out, changed, tasks, phase);
+    expect(who("web/src/cart.ts:3:1 error")).toBe("uiux-builder");
+    expect(who("\u001b[31m./src/cart.ts\u001b[0m(3,1): error")).toBe("uiux-builder"); // printed from web/
+    expect(who("web/src/cart.test.ts: not assignable")).toBe("uiux-builder");
+    expect(who("api/tests/test_a.py:9: error")).toBe("backend-builder");
+    expect(who("out of memory")).toBe("infra-builder");
+  });
+
+  it("a final failure goes to the builder whose file it names", async () => {
+    const repo = makeRepo();
+    setConfig(
+      repo,
+      "commands: { build: \"test -f src/ok.js || { echo 'app.js:3 broken'; exit 1; }\" }\n",
+    );
+    const wf = join(repo, ".factory", "workflows", "build.yaml");
+    writeFileSync(
+      wf,
+      readFileSync(wf, "utf8").replace("backend-builder]", "backend-builder, architect]"),
+    );
+    sh(repo, "commit", "-qam", "workflow");
+    const fake = fakeAgent({
+      planner: plannerOf(TASKS.map((t) => (t.id === "t2" ? { ...t, agent: "architect" } : t))),
+      architect: (o) =>
+        write(
+          o.cwd,
+          o.prompt.includes("fails on this branch") ? "src/ok.js" : "src/app.js",
+          "1\n",
+        ) as undefined,
+    });
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fake.runAgent, io: fakeIO().io },
+    );
+    expect(s.status).toBe("done");
+    expect(fake.of("architect")).toHaveLength(2);
+    expect(fake.of("backend-builder")).toHaveLength(1); // only its own task
   });
 
   it("a final failure naming a locked test is offered to the test builder before the fixer runs", async () => {
@@ -1844,7 +1925,7 @@ describe("edit at gate", () => {
     expect(JSON.stringify(eventsOf(repo, s.id))).toContain("dropped check for task r1");
   });
 
-  it("AC-6: the review round count restarts after an edit and open findings are shown", async () => {
+  it("AC-6: the review round count restarts after an edit and unchecked answers are shown", async () => {
     const repo = makeRepo();
     const fake = fakeAgent({
       "reviewer-a": (_o, n) => ({
@@ -1855,15 +1936,18 @@ describe("edit at gate", () => {
     const s = await startRun(planRun(repo), { runAgent: fake.runAgent, io });
     expect(s.status).toBe("done");
     const planner = fake.of("planner");
-    expect(planner).toHaveLength(4);
+    expect(planner).toHaveLength(5); // draft, edit, two fixes, settle
     expect(planner[2].resume).toBe("sess-planner-2");
-    expect(planner[3].resume).toBe("sess-planner-3");
+    expect(planner[4].resume).toBe("sess-planner-4");
+    expect(planner[4].prompt).toContain("never undo what the user wrote");
     expect(fake.of("reviewer-a")).toHaveLength(4);
     const details = gates[1].details ?? [];
     expect(
       details.some((l) => l.includes("Stopped after round 3") && l.includes("max rounds")),
     ).toBe(true);
-    expect(details).toContain("Open findings:");
+    expect(details).toContain(
+      "The planner answered these last, and no reviewer has checked the answer:",
+    );
     const rounds = eventsOf(repo, s.id)
       .filter((e) => e.type === "phase_start" && e.phase === "plan")
       .map((e) => e.data?.round);

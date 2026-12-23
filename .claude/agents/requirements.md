@@ -42,9 +42,11 @@ Your output is returned as structured output:
   5. **Non-functional requirements** - only the ones that matter (performance, security, accessibility).
   6. **Assumptions** - everything you decided on the user's behalf.
   7. **Non-goals** - explicitly out of scope.
-  8. **Open questions** - only if something truly blocks; otherwise omit.
 
 For a **bug report**, the body must also contain: steps to reproduce, expected vs actual behaviour, and an
 acceptance criterion that a regression test can check (`WHEN <repro steps> THE SYSTEM SHALL <correct behaviour>`).
+
+Leave no open question in the document: ask it, or decide and list it under Assumptions. Keep the body within 100 lines
+and 1,200 words: say each thing once.
 
 Be concise. No marketing language, no implementation design - that is the architect's job.

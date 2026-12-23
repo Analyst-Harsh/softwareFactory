@@ -278,8 +278,9 @@ Unknown agent names fail fast when the workflow loads.
   fixed again in that session.
 - **A wrong check:** the planner writes each task's check without running it, so it can be mistaken. A builder can
   suggest a corrected command; you see both and decide. Retries also stop as soon as one changes nothing.
-- **Plan review rounds:** only blocking findings start another round, but the planner then gets the smaller ones too. A
-  reviewer that passed isn't asked again in later rounds.
+- **Plan review rounds:** only blocking findings start another round. Before you see the plan, the planner settles every
+  finding that is left, small ones too: it fixes it, asks you, or turns it down with a reason shown at the gate. That last
+  revision is not reviewed again. A reviewer that passed isn't asked again in later rounds.
 - **Types in tests:** tests are written before the code, so their own check only lints. Once all code is written, the factory
   type-checks them. Errors go straight to the test builder; if it changes nothing useful, the fixer looks at the code, and then you decide.
 - **A wrong test:** builders can't edit tests, so a mistake in one would block them. If a builder is out of retries,
