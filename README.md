@@ -86,7 +86,7 @@ factory run "todo CLI in node"
 3. **Plan:** approve the plan, the tasks, and the install/build/lint/test commands the planner picked.
 4. **Build:** watch the dashboard: tests first, then the code, task by task. Press `p` to pause any time
    and `factory resume` later.
-5. **Merge:** you get a branch to review: `git diff main...factory/<id>`, then `git merge` it yourself.
+5. **Merge:** you get a branch to review: `git diff main...<branch>`, then `git merge` it yourself.
 
 At every gate: `[v]` view, `[d]` diff, `[e]` edit in VS Code (or your `$EDITOR`), `[c]` request changes, `[a]` approve, `[q]` save & quit.
 See the [guide](docs/GUIDE.md) for questions, gates, pause/resume and cleanup.
@@ -115,7 +115,7 @@ bugfix             clarify ─► plan: reproduction test first ─► ✋ ─�
 refactor           plan ─► ✋ ─► build (behaviour unchanged, suite green) ─► you merge
 
 build = tests written & locked ─► tasks (parallel where independent), each verified by its own check
-        ─► build/lint/test once ─► code, quality & security review ─► fixes ─► branch factory/<id>
+        ─► build/lint/test once ─► code, quality & security review ─► fixes ─► branch feat/<topic>
 ```
 
 ✋ = a gate where you approve, edit or request changes. Workflows are plain YAML in
@@ -151,7 +151,7 @@ pre-recorded answers plus `autoApprove: true`).
 
 ## Safety
 
-Every run works in its own git worktree on branch `factory/<id>`, so your branch and working tree are never
+Every run works in its own git worktree and branch (named after the change, e.g. `feat/csv-export`), so your branch and working tree are never
 touched, and the factory never merges or pushes. Agents get only the tools their role needs, run Bash in a
 sandbox with network limited to package registries, start with secrets removed from the environment, and
 can't read `.env` or cloud credentials or run cloud, deploy or publish commands. Locked tests, capped retries
@@ -183,7 +183,7 @@ Under the hood:
                      └── P0/P1 fixes ──┤ [Goldfish: ai-architect-reviewer,
                        (may decline    │  security-reviewer] fresh, see only docs
                         with reason)   ▼  pass, or maxRounds ─► GATE (open findings shown)
-   4 Build       scaffold task first → tasks in order on factory/<run> branch
+   4 Build       scaffold task first → tasks in order on the run's branch
                  (independent tasks: parallel worktrees, ≤ maxParallel, merged back)
                  [test-builder] writes acceptance tests → tests are locked
                  [uiux | backend | infra builder] task card only → task check → commit

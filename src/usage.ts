@@ -123,6 +123,8 @@ export function tokenSummary(t?: unknown): string {
 }
 
 export function summaryLines(s: RunState): string[] {
+  const open = s.openFindings ?? [];
+  const notes = open.length ? ["  review notes (not fixed):", ...open.map((f) => `    ${f}`)] : [];
   const review = `  review:   git diff ${s.baseRef.slice(0, 12)}...${s.branch}`;
   if (s.status === "done") {
     return [
@@ -131,9 +133,10 @@ export function summaryLines(s: RunState): string[] {
       s.worktreeRemoved
         ? "  worktree: removed"
         : `  worktree: ${s.worktree}${s.note ? `  (${s.note})` : ""}`,
+      ...notes,
     ];
   }
-  return [`  branch:   ${s.branch}`, `  worktree: ${s.worktree}`, review];
+  return [`  branch:   ${s.branch}`, `  worktree: ${s.worktree}`, review, ...notes];
 }
 
 export function worktreeCell(s: RunState): string {

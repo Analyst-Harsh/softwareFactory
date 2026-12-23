@@ -39,6 +39,7 @@ export interface PlanOutput extends DocOutput {
   tasks: Task[];
   declined: { issue: string; reason: string }[]; // Goldfish findings deliberately not applied
   commands?: Commands; // install/build/lint/test the planner picked; .factory/config.yaml wins per key
+  branch?: string; // descriptive branch name, e.g. feat/todo-list
 }
 
 export interface Commands {
@@ -151,7 +152,9 @@ export interface RunState {
   createdAt: string;
   repoRoot: string; // user's repo (never modified except .factory/)
   worktree: string; // absolute path of the run's git worktree (agents' cwd)
-  branch: string; // factory/<id>
+  branch: string; // factory/<id> until the build starts, then plannedBranch
+  openFindings?: string[]; // what the last code review still noted, for the closing summary
+  plannedBranch?: string; // the planner's name for it, if usable
   baseRef: string; // commit the run branched from
   phaseIndex: number; // index into workflow.phases of the phase to (re)run
   sessions: Record<string, string>; // key (e.g. "planner", "requirements") -> SDK session id

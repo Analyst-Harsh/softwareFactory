@@ -50,6 +50,7 @@ interface Ctx {
   wf: Workflow;
   agents: Map<string, AgentDef>;
   budgetAsk?: Promise<boolean>; // shared budget confirmation (parallel reviewers ask once)
+  acceptedFailures?: Set<string>; // final commands the user chose to leave failing
   needsInstall?: Set<string>; // worktrees whose install failed or hasn't run yet: installed before the next checks
 }
 
@@ -168,6 +169,12 @@ const log = (ctx: Ctx, phase: string, message: string) =>
 /** Like log, but also written to the run's errors.log. */
 const logProblem = (ctx: Ctx, phase: string, message: string) =>
   emit(ctx, { type: "log", phase, data: { message, problem: true } });
+/** Ask yes/no and record the question and the answer in the run's events. */
+async function confirm(ctx: Ctx, phase: string, message: string): Promise<boolean> {
+  const yes = await ctx.deps.io.confirm(message);
+  log(ctx, phase, `Asked: ${message}\nAnswer: ${yes ? "yes" : "no"}`);
+  return yes;
+}
 const save = (ctx: Ctx) => st.saveState(ctx.state);
 
 function safePoint(ctx: Ctx): void {
@@ -213,7 +220,9 @@ async function call<T>(
   if (sessionKey && res.sessionId) state.sessions[sessionKey] = res.sessionId;
   save(ctx);
   if (state.costUsd >= ctx.wf.budgetUsd) {
-    ctx.budgetAsk ??= ctx.deps.io.confirm(
+    ctx.budgetAsk ??= confirm(
+      ctx,
+      phase,
       `Budget $${ctx.wf.budgetUsd} reached ($${state.costUsd.toFixed(2)} spent). Continue?`,
     );
     if (!(await ctx.budgetAsk)) throw new Paused(`budget $${ctx.wf.budgetUsd} reached`);
@@ -228,6 +237,7 @@ async function review(ctx: Ctx, phase: string, reviewers: string[], prompt: stri
   );
   const statuses: string[] = [];
   const blocking: Blocking[] = [];
+  const all: Blocking[] = [];
   results.forEach((r, i) => {
     const agent = reviewers[i];
     const v = r.output;
@@ -244,6 +254,7 @@ async function review(ctx: Ctx, phase: string, reviewers: string[], prompt: stri
     }
     const b = v.findings.filter((f) => f.severity === "P0" || f.severity === "P1");
     blocking.push(...b.map((f) => ({ ...f, agent })));
+    all.push(...v.findings.map((f) => ({ ...f, agent })));
     const minor = v.findings.length - b.length;
     statuses.push(
       `${agent}: ${b.length ? `fail (${b.length} blocking)` : "pass"}${minor ? ` · ${minor} minor noted` : ""}`,
@@ -255,7 +266,7 @@ async function review(ctx: Ctx, phase: string, reviewers: string[], prompt: stri
       data: { agent, verdict: v.verdict, findings: v.findings },
     });
   });
-  return { statuses, blocking };
+  return { statuses, blocking, all };
 }
 
 const findingLine = (f: Blocking) =>
@@ -505,8 +516,33 @@ async function elephant(
   st.writeArtifact(ctx.state, phase.output, plan.body);
   st.writeArtifact(ctx.state, "tasks.json", JSON.stringify(plan.tasks, null, 2));
   ctx.state.commands = planCommands(ctx, plan.commands);
+  ctx.state.plannedBranch = BRANCH_NAME.test(plan.branch ?? "") ? plan.branch : undefined;
   save(ctx);
   return plan;
+}
+
+/** <type>/<topic>, lower case. factory/ is taken by the runs themselves. */
+const BRANCH_NAME = /^(?!factory\/)[a-z][a-z0-9]*\/(?=.{1,60}$)[a-z0-9]+([._-][a-z0-9]+)*$/;
+
+/** Rename factory/<id> to the planner's name, once, before the first build commit. */
+function nameBranch(ctx: Ctx, phase: string): void {
+  const { state } = ctx;
+  const { worktree, plannedBranch } = state;
+  if (!plannedBranch || state.branch !== `factory/${state.id}`) return;
+  const current = () => git.git(["branch", "--show-current"], worktree);
+  // Already renamed if a crash came before the save.
+  if (current() === state.branch) {
+    const free = git.branchFree(state.repoRoot, plannedBranch);
+    const name = free ? plannedBranch : `${plannedBranch}-${state.id}`;
+    try {
+      git.git(["branch", "-m", name], worktree);
+    } catch (e) {
+      logProblem(ctx, phase, `branch stays ${state.branch}: ${(e as Error).message}`);
+    }
+  }
+  state.branch = current();
+  save(ctx);
+  log(ctx, phase, `branch: ${state.branch}`);
 }
 
 const blockedList = () => blockedCommands(loadGuardrails().permissions.deny);
@@ -572,6 +608,7 @@ async function egmPhase(ctx: Ctx, phase: EgmPhaseT, revise?: string): Promise<vo
     const details = [
       ...statuses,
       `Tasks: ${plan.tasks.length} · declined findings: ${plan.declined.length}`,
+      `Branch: ${ctx.state.plannedBranch ?? ctx.state.branch}`,
       `Commands: ${
         Object.entries(ctx.state.commands)
           .map(([k, v]) => `${k}=${v}`)
@@ -682,7 +719,9 @@ async function taskCheck(ctx: Ctx, task: Task, cwd: string, phase: string): Prom
   if (r.code === 127) {
     // Command not found: the builder can't fix that, so ask now instead of spending retries on it.
     logProblem(ctx, phase, `check for ${task.id} can't run (\`${task.check}\`): command not found`);
-    const skip = await ctx.deps.io.confirm(
+    const skip = await confirm(
+      ctx,
+      phase,
       `Task ${task.id}: its check \`${task.check}\` can't run (command not found):\n${truncateTail(r.out)}\nSkip the check and continue?`,
     );
     if (skip) return [];
@@ -716,17 +755,25 @@ function inFiles(file: string, files: string[]): boolean {
 
 /**
  * Builders can't edit locked tests, so a wrong test would fail their check forever. If a failure names
- * test files, ask the user whether the test builder may look at them; returns those files on yes.
+ * test files, ask the user whether the test builder may look at them.
+ * Returns those files on yes, [] on no, undefined if there was nothing to ask.
  */
 // ponytail: matched by file name, so same-named files elsewhere are offered too; the user sees the list
-async function offerTestFix(ctx: Ctx, cwd: string, failure: string): Promise<string[]> {
+async function offerTestFix(
+  ctx: Ctx,
+  phase: string,
+  cwd: string,
+  failure: string,
+): Promise<string[] | undefined> {
   const files = git
     .git(["ls-files", "--cached", "--others", "--exclude-standard"], cwd)
     .split("\n")
     .filter((f) => isLockedPath(f, ctx.wf.lockedPaths) && isLockedPath(f, DEFAULT_LOCKED_PATHS))
     .filter((f) => failure.includes(basename(f)));
-  if (!files.length) return [];
-  const ok = await ctx.deps.io.confirm(
+  if (!files.length) return undefined;
+  const ok = await confirm(
+    ctx,
+    phase,
     `This still fails, and the output names tests that builders may not edit: ${files.join(", ")}.\n${truncateTail(failure, 1500)}\nLet the test builder check whether the test itself is wrong?`,
   );
   return ok ? files : [];
@@ -780,7 +827,7 @@ async function runTask(
     const reason = reasons.join("\n\n");
     if (attempt >= phase.maxRetries && !isTest && !offered) {
       offered = true;
-      testFixes = await offerTestFix(ctx, cwd, reason);
+      testFixes = (await offerTestFix(ctx, phase.id, cwd, reason)) ?? [];
       if (testFixes.length) {
         logProblem(ctx, phase.id, `${task.id}: sent to ${phase.testBuilder}:\n${reason}`);
         const prompt = P.testFixPrompt(testFixes, truncateTail(reason));
@@ -799,7 +846,9 @@ async function runTask(
       // Work that git refuses can't be kept: the next task would inherit it, or its worktree is deleted.
       const keep =
         !refused &&
-        (await ctx.deps.io.confirm(
+        (await confirm(
+          ctx,
+          phase.id,
           `Task ${task.id} failed after ${phase.maxRetries} retries: ${first}. Keep its changes and continue?`,
         ));
       if (!keep) throw new Paused(`task ${task.id} failed: ${refused ?? first}`);
@@ -910,7 +959,7 @@ async function fix(
   prompt: string,
   message: string,
   sessionKey?: string, // e.g. task:T3 → resume the session that built the code
-): Promise<void> {
+): Promise<string> {
   const wt = ctx.state.worktree;
   const before = git.head(wt);
   const unlocked = editsTests(ctx, phase, agent);
@@ -941,6 +990,7 @@ async function fix(
   }
   if (ctx.state.build) ctx.state.build.lastTaskCommit = git.head(wt);
   save(ctx);
+  return res.text; // what the agent said it did
 }
 
 /** Run build → lint → test once each; a failing one goes to the fixer, then reruns only that command. */
@@ -949,6 +999,7 @@ async function finalCommands(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
   // e.g. a new project whose tasks had no checks: deps were never installed
   if (ctx.needsInstall?.has(wt)) await install(ctx, wt, phase.id);
   const b = ctx.state.build;
+  ctx.acceptedFailures ??= new Set();
   for (const name of ["build", "lint", "test"] as const) {
     const cmd = ctx.state.commands[name];
     if (!cmd) continue;
@@ -958,38 +1009,31 @@ async function finalCommands(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
       log(ctx, phase.id, "tests fail, but the baseline was already failing — not auto-fixing");
       continue;
     }
-    const failed = () =>
+    let offered = false;
+    for (let fixes = 0; r.code !== 0; ) {
       logProblem(ctx, phase.id, `final ${name} fail (\`${cmd}\`):\n${truncateTail(r.out)}`);
-    for (let i = 0; r.code !== 0 && i < phase.maxRetries; i++) {
-      failed();
+      // ponytail: accepting a failure covers any later failure of that command in this session
+      if (ctx.acceptedFailures.has(name)) break;
       safePoint(ctx);
-      await fix(
-        ctx,
-        phase,
-        phase.fixer,
-        P.commandFixPrompt(name, cmd, truncateTail(r.out)),
-        `factory: fix ${name} (attempt ${i + 1})`,
-      );
-      r = await runCmd(cmd, wt);
-    }
-    if (r.code !== 0) {
-      const tests = await offerTestFix(ctx, wt, r.out);
-      if (tests.length) {
-        failed();
+      // Before the fixer: it can't edit tests, so for a wrong test it could only work around the rule.
+      const tests = offered ? undefined : await offerTestFix(ctx, phase.id, wt, r.out);
+      if (tests) offered = true;
+      if (tests?.length) {
         const prompt = P.testFixPrompt(tests, truncateTail(r.out));
         await fix(ctx, phase, phase.testBuilder, prompt, `factory: fix tests for ${name}`);
-        r = await runCmd(cmd, wt);
+      } else if (fixes < phase.maxRetries) {
+        fixes++;
+        const prompt = P.commandFixPrompt(name, cmd, truncateTail(r.out));
+        await fix(ctx, phase, phase.fixer, prompt, `factory: fix ${name} (attempt ${fixes})`);
+      } else {
+        const msg = `${name} still fails after ${phase.maxRetries} fix attempts. Continue anyway?`;
+        if (!(await confirm(ctx, phase.id, msg))) throw new Paused(`final ${name} failing`);
+        ctx.acceptedFailures.add(name);
+        break;
       }
+      r = await runCmd(cmd, wt);
     }
     if (r.code === 0) log(ctx, phase.id, `final ${name} pass`);
-    else failed();
-    if (
-      r.code !== 0 &&
-      !(await ctx.deps.io.confirm(
-        `${name} still fails after ${phase.maxRetries} fix attempts. Continue anyway?`,
-      ))
-    )
-      throw new Paused(`final ${name} failing`);
   }
 }
 
@@ -1006,6 +1050,7 @@ async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
     log(ctx, phase.id, `task ${t.id}: unknown builder "${t.agent}", using ${phase.builders[0]}`);
     t.agent = phase.builders[0];
   }
+  nameBranch(ctx, phase.id);
   if (state.build) git.resetHard(wt, state.build.lastTaskCommit);
   else state.build = { taskIndex: 0, lastTaskCommit: git.head(wt) };
   const b = state.build;
@@ -1052,11 +1097,15 @@ async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
     let d = git.diff(wt, state.baseRef);
     if (d.length > 150_000)
       d = `${d.slice(0, 150_000)}\n…[diff truncated at 150k chars; inspect the worktree for the rest]`;
-    const { blocking } = await review(ctx, phase.id, phase.reviewers, P.codeReviewPrompt(state, d));
+    const prompt = P.codeReviewPrompt(state, d);
+    const { blocking, all } = await review(ctx, phase.id, phase.reviewers, prompt);
+    // Each review covers the whole change, so the last one says what is still open.
+    state.openFindings = all.map(findingLine);
+    save(ctx);
     if (!blocking.length) return;
     if (round >= phase.maxRetries) {
       const msg = `Code review still has ${blocking.length} blocking finding(s) after ${phase.maxRetries} fix rounds:\n${blocking.map(findingLine).join("\n")}\nContinue anyway?`;
-      if (await ctx.deps.io.confirm(msg)) return;
+      if (await confirm(ctx, phase.id, msg)) return;
       throw new Paused("blocking review findings");
     }
     // Route each finding to the task that owns its file: that task's builder fixes it, resuming the
@@ -1066,10 +1115,12 @@ async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
       const task = ownerOf(f.file, tasks);
       groups.set(task, [...(groups.get(task) ?? []), f]);
     }
+    const before = git.head(wt);
+    const replies: string[] = [];
     for (const [task, findings] of groups) {
       safePoint(ctx);
       const agent = task?.agent ?? phase.fixer;
-      await fix(
+      const reply = await fix(
         ctx,
         phase,
         agent,
@@ -1077,6 +1128,13 @@ async function implementPhase(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
         `factory: address review findings (round ${round + 1}, ${task ? `${task.id} ` : ""}${agent})`,
         task && `task:${task.id}`,
       );
+      replies.push(`${agent}: ${truncateTail(reply, 1000)}`);
     }
+    if (git.head(wt) === before) {
+      const msg = `The builders changed nothing for ${blocking.length} blocking finding(s):\n${blocking.map(findingLine).join("\n")}\nThey said:\n${replies.join("\n")}\nContinue anyway?`;
+      if (await confirm(ctx, phase.id, msg)) return;
+      throw new Paused("blocking review findings");
+    }
+    await finalCommands(ctx, phase); // a fix can break what passed before
   }
 }

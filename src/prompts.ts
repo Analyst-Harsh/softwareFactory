@@ -50,8 +50,9 @@ export const PLAN_SCHEMA = {
       properties: { install: str, build: str, lint: str, test: str },
       additionalProperties: false,
     },
+    branch: str,
   },
-  required: ["summary", "body", "tasks", "declined", "commands"],
+  required: ["summary", "body", "tasks", "declined", "commands", "branch"],
   additionalProperties: false,
 };
 
@@ -151,8 +152,9 @@ const PLAN_FORMAT = `The user reads "body" to decide whether to approve, and may
 ## Technical details — approach, signatures, test strategy, agents and deps per task, declined findings. For the reviewers.`;
 
 const PLAN_OUTPUT = `Return structured output: "summary" (5-10 lines), "body" (full plan markdown), "tasks" (ordered build tasks: id, title, agent, deps, files, description, interfaces?, check?, acceptance[]; the scaffold task first; acceptance tests by the test builder before the code that satisfies them), "declined" (review findings you deliberately did not apply, each with a reason; [] if none) and "commands" (install/build/lint/test: for an existing repo what its CI and manifests actually run, checking CI config first; for a new project what the scaffold will set up; omit a key the project has no step for).
+Also return "branch": a short name that says what this change delivers, as <type>/<topic> in lower case with dashes, e.g. "feat/csv-export" or "fix/login-timeout". Follow the project's documented branch convention if it has one; else the type is feat, fix, refactor, test, docs or chore. Keep it unchanged when you revise the plan.
 ${PLAN_FORMAT}
-Give each task a "check": one cheap shell command scoped to that task's files or package, which the factory runs after the task (e.g. \`pnpm --filter api build\`, \`eslint src/auth/*.ts\`, \`go build ./auth/...\`, \`pytest tests/test_auth.py\`). A test-builder task's check must not depend on code from later tasks: it may compile or collect the tests (e.g. \`tsc --noEmit -p test\`, \`pytest --collect-only tests/test_auth.py\`) but must not require them to pass. The "commands" run once at the end of the build; in big repos and monorepos choose ones that stay scoped and affordable (affected packages, not the whole world).`;
+Give each task a "check": one cheap shell command scoped to that task's files or package, which the factory runs after the task (e.g. \`pnpm --filter api build\`, \`eslint src/auth/*.ts\`, \`go build ./auth/...\`, \`pytest tests/test_auth.py\`). A test-builder task's check must not depend on code from later tasks: it may compile or collect the tests (e.g. \`tsc --noEmit -p test\`, \`pytest --collect-only tests/test_auth.py\`) but must not require them to pass. Builders cannot correct tests later, so if the project has a linter or type checker, that check must run both on the new test files, switching off only the errors caused by code that does not exist yet (e.g. \`ruff check tests/test_auth.py && mypy --disable-error-code=import-not-found tests/test_auth.py\`), even if the requirement names a weaker check. The "commands" run once at the end of the build; in big repos and monorepos choose ones that stay scoped and affordable (affected packages, not the whole world).`;
 
 export function planPrompt(state: RunState, inputs: string[], pinned: Commands = {}): string {
   const cmds = Object.entries(pinned).filter(([, v]) => v);
@@ -203,9 +205,13 @@ export function taskCard(
   return `# Task card\n\`\`\`json\n${JSON.stringify(task, null, 2)}\n\`\`\`\n\n# Plan summary\n${planSummary}\n\n# Check\n${check}\n\n# Project commands (run by the factory once at the end; do not run them yourself)\n${cmds || "(none configured)"}\n\n# Rules\n- Do only this task; stay within its files where possible.\n- Do not run the full build, lint or test suite.\n${tests}\n- Do not commit, merge or push; the factory commits for you.\n- Finish with a short summary of what you changed.`;
 }
 
+/** Making a check pass by switching it off is not a fix. */
+const NO_SILENCING =
+  "Do not silence, ignore or loosen a lint, type or test rule, or its settings, to get a pass; if only that would help, change nothing and say so in your final text.";
+
 export function retryPrompt(failure: string, isTestBuilder = false, taskId?: string): string {
   const task = taskId ? `Task "id": "${taskId}"\n\n` : "";
-  return `${task}Your change did not pass the factory checks:\n\n${failure}\n\nFix it.${isTestBuilder ? "" : " Do not modify locked test paths."}`;
+  return `${task}Your change did not pass the factory checks:\n\n${failure}\n\nFix it. ${NO_SILENCING}${isTestBuilder ? "" : " Do not modify locked test paths."}`;
 }
 
 export function testFixPrompt(files: string[], failure: string): string {
@@ -213,7 +219,7 @@ export function testFixPrompt(files: string[], failure: string): string {
 }
 
 export function commandFixPrompt(name: string, cmd: string, output: string): string {
-  return `\`${name}\` (\`${cmd}\`) fails on this branch:\n\n${output}\n\nFix the code so it passes, and rerun only that command to verify. Do not modify locked test paths; if a test seems wrong, say so in your final text instead of editing it.`;
+  return `\`${name}\` (\`${cmd}\`) fails on this branch:\n\n${output}\n\nFix the code so it passes, and rerun only that command to verify. ${NO_SILENCING} Do not modify locked test paths; if a test seems wrong, say so in your final text instead of editing it.`;
 }
 
 export function codeReviewPrompt(state: RunState, diff: string): string {
@@ -221,5 +227,5 @@ export function codeReviewPrompt(state: RunState, diff: string): string {
 }
 
 export function reviewFixPrompt(findings: (Finding & { agent?: string })[]): string {
-  return `Code reviewers raised these blocking findings:\n${findingLines(findings)}\n\nFix them. Do not modify locked test paths; if a finding is wrong, say why in your final text.`;
+  return `Code reviewers raised these blocking findings:\n${findingLines(findings)}\n\nFix them. ${NO_SILENCING} Do not modify locked test paths; if a finding is wrong, say why in your final text.`;
 }

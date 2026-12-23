@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { extname, join } from "node:path";
-import type { FactoryEvent, RunState } from "./types.js";
+import type { FactoryEvent, Finding, RunState } from "./types.js";
 
 export function runDir(repoRoot: string, id: string): string {
   return join(repoRoot, ".factory", "runs", id);
@@ -90,15 +90,20 @@ export function listRuns(repoRoot: string): RunState[] {
 export function errorEntry(ev: FactoryEvent): string | undefined {
   const d = (ev.data ?? {}) as Record<string, string | number | boolean | undefined>;
   let what: string;
+  const blocking = ((ev.data?.findings ?? []) as Finding[]).filter((f) =>
+    /^P[01]$/.test(f.severity),
+  );
   if (ev.type === "error") what = "run failed";
   else if (ev.type === "agent_end" && d.ok === false) what = "agent call failed";
   else if (ev.type === "review" && d.verdict === "error") what = "reviewer failed";
+  else if (ev.type === "review" && blocking.length) what = "blocking review findings";
   else if (ev.type === "log" && d.problem) what = "problem";
   else if (ev.type === "task" && d.status === "retry") what = `task retry ${d.attempt}`;
   else if (ev.type === "task" && d.status === "failed") what = "task failed";
   else return undefined;
   const where = [ev.phase && `phase ${ev.phase}`, d.taskId && `task ${d.taskId}`, ev.agent];
-  const why = [d.message ?? d.reason ?? d.error, d.detail].filter(Boolean).join("\n");
+  const found = blocking.map((f) => `${f.severity} ${f.issue}${f.file ? ` (${f.file})` : ""}`);
+  const why = [d.message ?? d.reason ?? d.error, d.detail, ...found].filter(Boolean).join("\n");
   return `=== ${[ev.ts, what, ...where].filter(Boolean).join(" · ")}\n${why}\n\n`;
 }
 

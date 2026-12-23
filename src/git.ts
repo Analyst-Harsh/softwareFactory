@@ -129,6 +129,11 @@ export function branchExists(root: string, branch: string): boolean {
   return run(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], root).status === 0;
 }
 
+/** Is this branch name free, both locally and on origin (as last fetched)? */
+export const branchFree = (root: string, branch: string): boolean =>
+  !branchExists(root, branch) &&
+  run(["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}`], root).status !== 0;
+
 /** True if `ref` is reachable from `of`; false on any error. */
 export function isAncestor(root: string, ref: string, of = "HEAD"): boolean {
   return run(["merge-base", "--is-ancestor", ref, of], root).status === 0;

@@ -46,6 +46,17 @@ describe("errorEntry", () => {
       expect(text).toContain(part);
   });
 
+  it("includes blocking review findings, but not minor ones", () => {
+    const review = (severity: string) =>
+      ev({
+        type: "review",
+        agent: "code-reviewer",
+        data: { verdict: "changes", findings: [{ severity, issue: "ISSUE", file: "a.ts" }] },
+      });
+    expect(errorEntry(review("P1"))).toMatch(/code-reviewer\nP1 ISSUE \(a.ts\)/);
+    expect(errorEntry(review("P2"))).toBeUndefined();
+  });
+
   it("keeps the details of a failed agent call and ignores normal events", () => {
     const failed = ev({
       type: "agent_end",

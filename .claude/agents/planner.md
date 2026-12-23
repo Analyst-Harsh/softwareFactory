@@ -60,8 +60,11 @@ files. Do not create tasks for things the engine does itself (running lint/tests
   must be clear to someone who has not read the code. Put precision in the task cards, not there.
 - `tasks`: the task cards as above.
 - `declined`: reviewer findings you deliberately did not apply.
+- A test task's `check` runs the project's linter and type checker on the new tests, ignoring only errors caused by code
+  that does not exist yet. Tests are locked afterwards, so a mistake left in one blocks every later builder.
 - `commands`: always. For an existing repo, what its CI and manifests actually run (check CI config first); for a new
   project, what the scaffold sets up. Leave a key out if the repo has no such step.
+- `branch`: `<type>/<topic>`, e.g. `feat/csv-export`. Follow the project's own convention if it documents one.
 
 ## Reviewer findings
 Goldfish reviewers review your plan with fresh eyes each round. For every finding:

@@ -1168,7 +1168,7 @@ describe("engine: per-task checks and final commands", () => {
     const fake = wrongTest(true);
     const asked: string[] = [];
     const { io } = fakeIO();
-    io.confirm = async (m) => (asked.push(m), true);
+    io.confirm = async (m) => asked.push(m) > 0;
     const s = await startRun(
       { cwd: repo, requirement: "x", workflow: "build" },
       { runAgent: fake.runAgent, io },
@@ -1186,7 +1186,7 @@ describe("engine: per-task checks and final commands", () => {
       const fake = wrongTest(false);
       const { io } = fakeIO();
       const asked: string[] = [];
-      io.confirm = async (m) => (asked.push(m), confirm && asked.length === 1);
+      io.confirm = async (m) => asked.push(m) === 1 && confirm;
       const s = await startRun(
         { cwd: makeRepo(), requirement: "x", workflow: "build" },
         { runAgent: fake.runAgent, io },
@@ -1210,6 +1210,197 @@ describe("engine: per-task checks and final commands", () => {
     );
     expect(s.status).toBe("done");
     expect(sh(repo, "show", `${s.branch}:test/app.test.js`)).toBe("// ok");
+  });
+
+  describe("branch name", () => {
+    const run = async (branch: string, repo = makeRepo()) => {
+      const fake = fakeAgent({
+        planner: () => ({
+          output: { summary: "s", body: "B", tasks: TASKS, declined: [], branch },
+        }),
+      });
+      const { io, gates } = fakeIO();
+      const s = await startRun(
+        { cwd: repo, requirement: "x", workflow: "feature" },
+        { runAgent: fake.runAgent, io },
+      );
+      expect(s.status).toBe("done");
+      expect(sh(repo, "log", "--format=%s", s.branch)).toContain("factory(t3)");
+      return { s, repo, gates };
+    };
+
+    it("the planner's name is shown at the plan gate and used for the branch", async () => {
+      const { s, repo, gates } = await run("feat/todo-list");
+      expect(s.branch).toBe("feat/todo-list");
+      expect(gates[1].details).toContain("Branch: feat/todo-list");
+      expect(sh(repo, "branch", "--list", "factory/*")).toBe("");
+      expect(loadState(repo, s.id).branch).toBe("feat/todo-list");
+    });
+
+    it("a name that is taken gets the run id added; the other branch is untouched", async () => {
+      const repo = makeRepo();
+      sh(repo, "branch", "feat/todo-list");
+      const before = sh(repo, "rev-parse", "feat/todo-list");
+      const { s } = await run("feat/todo-list", repo);
+      expect(s.branch).toBe(`feat/todo-list-${s.id}`);
+      expect(sh(repo, "rev-parse", "feat/todo-list")).toBe(before);
+    });
+
+    it.each(["main", "Feat/Todo", "feat/a b", "feat/../x", "-D/x", "factory/x", ""])(
+      "an unusable name %j keeps factory/<id>",
+      async (name) => {
+        const { s } = await run(name);
+        expect(s.branch).toBe(`factory/${s.id}`);
+      },
+    );
+
+    it("a name git cannot create keeps factory/<id> and the run goes on", async () => {
+      const repo = makeRepo();
+      sh(repo, "branch", "feat"); // git can't have both feat and feat/x
+      const { s } = await run("feat/todo-list", repo);
+      expect(s.branch).toBe(`factory/${s.id}`);
+    });
+
+    it("resuming after a crash right after the rename finds the renamed branch", async () => {
+      const repo = makeRepo();
+      let calls = 0;
+      const fake = fakeAgent({
+        planner: () => ({
+          output: { summary: "s", body: "B", tasks: TASKS, declined: [], branch: "fix/todo" },
+        }),
+      });
+      const opts = { runAgent: fake.runAgent };
+      const s = await startRun(
+        { cwd: repo, requirement: "x", workflow: "build" },
+        {
+          ...opts,
+          io: fakeIO({ pause: () => fake.of("test-builder").length > 0 && calls++ < 1 }).io,
+        },
+      );
+      expect(s.status).toBe("paused");
+      saveState({ ...s, branch: `factory/${s.id}` }); // as if the rename was never saved
+      const r = await resumeRun(loadState(repo, s.id), { ...opts, io: fakeIO().io });
+      expect(r.status).toBe("done");
+      expect(r.branch).toBe("fix/todo");
+    });
+  });
+
+  describe("after a review fix", () => {
+    const p1 = (issue: string): Verdict => ({
+      verdict: "changes",
+      findings: [
+        { severity: "P1", issue, file: "src/app.js" },
+        { severity: "P3", issue: `minor-${issue}`, file: "src/app.js" },
+      ],
+    });
+    const start = async (
+      onFix: (o: RunAgentOptions, n: number) => void,
+      verdict: (n: number) => Verdict,
+      confirm = true,
+      test = "! grep -q BROKEN src/app.js",
+    ) => {
+      const repo = makeRepo();
+      setConfig(repo, `commands: { test: "${test}" }\n`);
+      let fixes = 0;
+      const fake = fakeAgent({
+        "code-reviewer": (_o, n) => ({ output: verdict(n) }),
+        "backend-builder": (o) => {
+          const task = o.prompt.match(/"id": "(t\d)"/)?.[1];
+          if (task) write(o.cwd, task === "t2" ? "src/app.js" : "src/util.js", "export {};\n");
+          else onFix(o, ++fixes);
+          return { text: "FIXER-SAYS" };
+        },
+      });
+      const asked: string[] = [];
+      const { io } = fakeIO();
+      io.confirm = async (m) => asked.push(m) > 0 && confirm;
+      const s = await startRun(
+        { cwd: repo, requirement: "x", workflow: "feature" },
+        { runAgent: fake.runAgent, io },
+      );
+      return { s, repo, fake, asked };
+    };
+
+    it("the project commands run again, so a fix can't leave the branch broken", async () => {
+      const { s, repo, fake } = await start(
+        (o, n) => write(o.cwd, "src/app.js", n === 1 ? "BROKEN\n" : "// ok\n"),
+        (n) => (n === 1 ? p1("wrong") : { verdict: "pass", findings: [] }),
+      );
+      expect(s.status).toBe("done");
+      expect(sh(repo, "show", `${s.branch}:src/app.js`)).toBe("// ok");
+      expect(fake.of("backend-builder").at(-1)?.prompt).toContain("fails on this branch");
+      expect(fake.of("code-reviewer")).toHaveLength(2); // the second review saw the repaired code
+    });
+
+    it("a fix that changes nothing goes to the user, not to another review", async () => {
+      const yes = await start(
+        () => {},
+        () => p1("wrong"),
+      );
+      expect(yes.s.status).toBe("done");
+      expect(yes.fake.of("code-reviewer")).toHaveLength(1);
+      expect(yes.asked).toHaveLength(1);
+      expect(yes.asked[0]).toContain("FIXER-SAYS");
+      const no = await start(
+        () => {},
+        () => p1("wrong"),
+        false,
+      );
+      expect(no.s.status).toBe("paused");
+    });
+
+    it("a failing command the user accepted is not asked about or fixed again", async () => {
+      const { s, asked, fake } = await start(
+        (o, n) => write(o.cwd, "src/app.js", `// v${n}\n`),
+        (n) => (n === 1 ? p1("wrong") : { verdict: "pass", findings: [] }),
+        true,
+        "test ! -e src/app.js",
+      );
+      expect(s.status).toBe("done");
+      expect(asked).toHaveLength(1);
+      expect(
+        fake.of("backend-builder").filter((c) => c.prompt.includes("fails on this branch")),
+      ).toHaveLength(2);
+    });
+
+    it("the summary lists findings still open after the last review", async () => {
+      const { s } = await start(
+        (o, n) => write(o.cwd, "src/app.js", `// v${n}\n`),
+        (n) =>
+          n === 1
+            ? p1("first")
+            : { verdict: "pass", findings: [{ severity: "P2", issue: "LEFT-OVER" }] },
+      );
+      const text = summaryLines(s).join("\n");
+      expect(text).toContain("P2 code-reviewer: LEFT-OVER");
+      expect(text).not.toContain("minor-first");
+    });
+  });
+
+  it("a final failure naming a locked test is offered to the test builder before the fixer runs", async () => {
+    const repo = makeRepo();
+    setConfig(
+      repo,
+      'commands: { test: "! grep -q WRONG test/app.test.js || { echo HIT-$((1+1)) app.test.js; exit 1; }" }\n',
+    );
+    const fake = wrongTest(true, false);
+    await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fake.runAgent, io: fakeIO().io },
+    );
+    expect(
+      fake.of("backend-builder").filter((c) => c.prompt.includes("fails on this branch")),
+    ).toHaveLength(0);
+  });
+
+  it("yes/no questions and their answers are recorded", async () => {
+    const repo = makeRepo();
+    setConfig(repo, 'commands: { build: "false" }\n');
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fakeAgent().runAgent, io: fakeIO({ confirm: false }).io },
+    );
+    expect(eventsOf(repo, s.id)).toMatch(/still fails after[^"]*Answer: no"/);
   });
 
   it("errors.log says which step failed and keeps the failing command's output", async () => {

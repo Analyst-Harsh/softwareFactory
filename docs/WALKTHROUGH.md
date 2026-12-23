@@ -79,7 +79,8 @@ builds `deps = { runAgent, io }` and calls `startRun()`. Because dependencies ar
 
 **② Create the run** (`engine.ts` `startRun`):
 - `repoRootOf(cwd)`, require ≥ 1 commit, warn if the tree is dirty.
-- `git worktree add -b factory/<id> .factory/worktrees/<id> HEAD`. From here on **every agent's
+- `git worktree add -b factory/<id> .factory/worktrees/<id> HEAD`. `nameBranch` renames the branch to the planner's
+  name when the build starts. From here on **every agent's
   `cwd` is the worktree**, so the user's checkout is never touched.
 - `RunState` is written to `.factory/runs/<id>/state.json`, then `execute()`.
 
@@ -109,7 +110,7 @@ stores the SDK `sessionId`, and asks once if the run's `budgetUsd` is crossed.
 | `implement` | `implementPhase` | The build loop (§5.4) |
 
 **⑥ End**: `status: "done"`, a `run_end` event, and the CLI prints the branch and cost. The engine
-**never merges**: you review `git diff <base>...factory/<id>`. On `done`, `execute()` calls
+**never merges**: you review `git diff <base>...<branch>`. On `done`, `execute()` calls
 `releaseWorktree()` (`cleanup.ts`): the worktree is removed and the branch kept (`state.worktreeRemoved`,
 shown as `(removed)` in `factory status`). A worktree with uncommitted changes is kept and `state.note`
 says why. Paused and failed runs keep their worktree.
@@ -182,7 +183,8 @@ for each task (safePoint before each):
           offerTestFix asks to let the test builder correct it (once) → then io.confirm (escalate)
    git commitAll "factory(T7): …"; refused by a git hook → same retries with its output, then pause
    state.build.lastTaskCommit = HEAD
-final: finalCommands = build → lint → test once each, fixer loop if red (up to maxRetries) · reviewers on the full diff → fixer loop on P0/P1
+final: finalCommands = build → lint → test once each, offerTestFix if a locked test is named, else fixer loop (up to maxRetries)
+       reviewers on the full diff → P0/P1 to the owning builder → finalCommands again → next review
 ```
 - Each task's `check` is chosen by the planner (scoped, cheap), shown at the plan gate as `Checks:` (`(no check)` if
   none). `planChecks` drops checks the guardrails block: the task stays and a log line is written.
@@ -240,7 +242,7 @@ alias factory='node "$HOME/Dev/AI Projects/softwareFactory/dist/cli.js"'
 
 cd ~/code/other-repo           # any project (or an empty folder), any language; no setup step
 factory run "add password reset"        # or: -w bugfix / -w refactor
-git diff main...factory/<id>             # review, then merge yourself
+git diff main...<branch>                 # review, then merge yourself
 ```
 What adapts per repo: the planner picks `install/build/lint/test` and you approve them at the plan gate (pin any in
 `.factory/config.yaml`, e.g. `test: pytest`), `lockedPaths` in the same file (only if your tests sit outside the

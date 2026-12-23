@@ -34,6 +34,10 @@ Risks, Not included, Technical details. Only the last section is technical. The 
 plan back to the planner once if a section or the diagram is missing. Diagrams are Mermaid: in VS Code open the
 preview (`Cmd+Shift+V` / `Ctrl+Shift+V`) with a Mermaid extension installed.
 
+**Branch name:** the planner names the branch after the change (`feat/csv-export`, `fix/login-timeout`), following your
+project's convention if it documents one. The plan gate shows it. A run is on `factory/<id>` until the build
+starts, and stays there if the name can't be used. If the name is taken, the run id is added.
+
 Every revision is kept (`plan.v1.md`, `plan.v2.md`, …) in `.factory/runs/<id>/artifacts/`.
 
 ## Pause and resume
@@ -52,13 +56,15 @@ run budget also pauses the run cleanly.
 ## When something goes wrong
 
 `.factory/runs/<id>/errors.log` lists every problem of a run in order: the time, the phase, the task, the agent and
-the full reason, including the output of a failed check, install, commit or final command. It also keeps problems
-that a retry fixed. The end of a run prints its path. `events.jsonl` beside it has everything else that happened.
+the full reason, including blocking review findings and the output of a failed check, install, commit or final command. It also keeps problems
+that a retry fixed. The end of a run prints its path. `events.jsonl` beside it has everything else that happened,
+including each yes/no question you were asked and your answer. Findings the last code review left open are listed
+in the closing summary.
 
 ## Cleaning up
 
-**Auto-removal.** When a run succeeds, its worktree is removed and the branch `factory/<id>` is kept. The
-summary says the branch is ready to review and shows `git diff <base>...factory/<id>`. If the worktree has
+**Auto-removal.** When a run succeeds, its worktree is removed and the run's branch is kept. The
+summary says the branch is ready to review and shows `git diff <base>...<branch>`. If the worktree has
 uncommitted changes it is kept, and the summary says why. `factory status` shows `(removed)` for removed
 worktrees. Paused and failed runs keep their worktree.
 
@@ -204,7 +210,7 @@ Unknown agent names fail fast when the workflow loads.
 
 ## Guardrails
 
-- **Own branch and worktree:** every run works in `.factory/worktrees/<id>` on branch `factory/<id>`.
+- **Own branch and worktree:** every run works in `.factory/worktrees/<id>` on its own branch.
   Your branch and working tree are never touched.
 - **Never merges or pushes:** you review and merge.
 - **Test locking:** a hook denies Write/Edit on `lockedPaths`. After each task, the git diff is checked
@@ -244,8 +250,11 @@ Unknown agent names fail fast when the workflow loads.
   review finding goes to the fixer (or the owning task's builder), up to `maxRetries` times. After
   that, you decide. A commit your repo's git hooks refuse is retried the same way, then pauses the run;
   the factory never skips hooks.
-- **A wrong test:** builders can't edit tests, so a mistake in one would block them. If a builder is out of retries
-  and the failure names a test file, the factory asks whether the test builder may check it. Say yes only if the
+- **Checks after review fixes:** the final commands run again after every round of review fixes, before the next review.
+  If the builders changed nothing, you decide instead of paying for another review. A failure you accept isn't
+  fixed again in that session.
+- **A wrong test:** builders can't edit tests, so a mistake in one would block them. If a builder is out of retries,
+  or a final command fails, and the failure names a test file, the factory asks whether the test builder may check it. Say yes only if the
   message points at the test itself. The test builder is told never to weaken a test, and its change is listed
   under "edits outside their task".
 - **Sandbox:** Bash runs sandboxed, with network limited to package registries. Outside the worktree it may
