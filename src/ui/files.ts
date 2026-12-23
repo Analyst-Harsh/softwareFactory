@@ -1,4 +1,4 @@
-// File helpers shared by the Ink gate panel and PlainIO: render markdown, diff revisions, run $EDITOR.
+// File helpers shared by the Ink gate panel and PlainIO: render markdown, diff revisions, run the editor.
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -33,10 +33,26 @@ export function diffSnapshot(snapshot: string, path: string): string {
   }
 }
 
-/** Opens $VISUAL/$EDITOR (may contain args, e.g. "code -w") on path. Caller must release the terminal first. */
+let codeFound: boolean | undefined; // looked up once: the gate asks on every redraw
+const hasCode = () => (codeFound ??= spawnSync("sh", ["-c", "command -v code"]).status === 0);
+
+/** $VISUAL or $EDITOR (may contain args) if set, else VS Code if installed, else vi. */
+export const editorCommand = (env: NodeJS.ProcessEnv = process.env, vsCode = hasCode()): string =>
+  env.VISUAL || env.EDITOR || (vsCode ? "code --wait" : "vi");
+
+const isVsCode = (editor: string) => /^code(\s|$)/.test(editor);
+
+export const editLabel = () =>
+  isVsCode(editorCommand()) ? "edit in VS Code (close the tab when done)" : "edit in $EDITOR";
+
+/** Opens the editor on path and waits until it closes. Caller must release the terminal first. */
 export function runEditor(path: string): void {
-  const editor = process.env.VISUAL || process.env.EDITOR || "vi";
-  spawnSync("sh", ["-c", `${editor} "$1"`, "editor", path], { stdio: "inherit" });
+  spawnSync("sh", ["-c", `${editorCommand()} "$1"`, "editor", path], { stdio: "inherit" });
+}
+
+/** Shows a diff side by side in VS Code if that is the editor; false = show it in the terminal instead. */
+export function openDiff(a: string, b: string): boolean {
+  return isVsCode(editorCommand()) && spawnSync("code", ["--diff", a, b]).status === 0;
 }
 
 export const readOr = (path: string) => {

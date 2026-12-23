@@ -178,7 +178,8 @@ for each task (safePoint before each):
    before = HEAD
    runAgent(builder, task card, lockedPaths)        // test-builder: no lock
    checks: agent ok? · revertLocked · taskCheck = only the task's own `check` (if any)
-   fail → resume the same session with the command and output tail, up to maxRetries → then io.confirm (escalate)
+   fail → resume the same session with the command and output tail, up to maxRetries → failure names a locked test?
+          offerTestFix asks to let the test builder correct it (once) → then io.confirm (escalate)
    git commitAll "factory(T7): …"; refused by a git hook → same retries with its output, then pause
    state.build.lastTaskCommit = HEAD
 final: finalCommands = build → lint → test once each, fixer loop if red (up to maxRetries) · reviewers on the full diff → fixer loop on P0/P1
@@ -202,6 +203,7 @@ final: finalCommands = build → lint → test once each, fixer loop if red (up 
 ```
 .factory/runs/<id>/state.json      phaseIndex · sessions{} · artifacts{} · costUsd · build{taskIndex,lastTaskCommit}
 .factory/runs/<id>/events.jsonl    append-only event log (the GUI's contract)
+.factory/runs/<id>/errors.log      only the problems, readable: `errorEntry` picks them out of the events
 .factory/runs/<id>/artifacts/      requirements.v1.md, plan.v2.md, tasks.json …
 ```
 Resume only happens at **safe points**: between phases, at gates, after each task commit. On resume in the build

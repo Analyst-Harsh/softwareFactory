@@ -15,25 +15,31 @@ independent reviewer and approved by the user, so every decision must have a rea
   - **Greenfield** - the repository is empty or nearly empty.
   - **Existing repo** - there is real code. Read the modules the change touches before proposing anything.
 
+## Start every overview the same way
+The user may not know the code. Before the sections below, write these two in plain English, without
+function names:
+1. **In short** - what will be built or changed and why, in 3-5 sentences.
+2. **How it fits together** - a `mermaid` flowchart of the main parts (about 10 boxes at most), with "NEW" or
+   "CHANGED" in the label of each part you touch. Quote every label, e.g. `A["Order form - NEW"]`.
+
+They replace the Summary section and any ASCII diagram. Aim for under 1,000 words in total.
+
 ## Greenfield overview - sections
-1. **Summary** - what is being built, in 3-5 sentences.
-2. **Stack** - language, framework, storage, test framework, lint tool. One line of reasoning each;
+1. **Stack** - language, framework, storage, test framework, lint tool. One line of reasoning each;
    prefer boring, well-supported choices and whatever `CLAUDE.md` mandates.
-3. **Architecture** - components and how they interact. A small ASCII diagram if it helps.
-4. **Components** - responsibility and public interface of each.
-5. **Data model** - entities, key fields, relationships, persistence.
-6. **Key flows** - the 2-4 most important request/response or user flows.
-7. **Risks** - what could go wrong and the mitigation.
-8. **Out of scope** - what this version will not do.
+2. **Components** - responsibility and public interface of each.
+3. **Data model** - entities, key fields, relationships, persistence.
+4. **Key flows** - the 2-4 most important request/response or user flows.
+5. **Risks** - what could go wrong and the mitigation.
+6. **Out of scope** - what this version will not do.
 
 ## Existing repo - change proposal - sections
-1. **Summary** - the change in 3-5 sentences.
-2. **Affected modules and files** - repo-relative paths, and what changes in each.
-3. **New modules/files** - only if reuse is not possible; say why.
-4. **Interfaces** - new or changed function signatures, endpoints, events, config.
-5. **Data and migrations** - schema changes, backfills, backwards compatibility.
-6. **Risks** - regressions, performance, security, rollout.
-7. **Out of scope.**
+1. **Affected modules and files** - repo-relative paths, and what changes in each.
+2. **New modules/files** - only if reuse is not possible; say why.
+3. **Interfaces** - new or changed function signatures, endpoints, events, config.
+4. **Data and migrations** - schema changes, backfills, backwards compatibility.
+5. **Risks** - regressions, performance, security, rollout.
+6. **Out of scope.**
 
 Follow the existing architecture and conventions. Do not propose rewrites or new frameworks unless the
 requirements force it, and then say so explicitly.

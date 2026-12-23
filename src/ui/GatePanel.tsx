@@ -5,7 +5,9 @@ import { useState } from "react";
 import type { GateDecision, GateRequest } from "../types.js";
 import {
   diffSnapshot,
+  editLabel,
   gitDiff,
+  openDiff,
   readOr,
   reconcileNotes,
   renderMarkdown,
@@ -77,9 +79,10 @@ export function GatePanel({
   useInput(
     (input) => {
       if (input === "v") setMode({ kind: "view", title: req.path, text: renderMarkdown(req.path) });
-      else if (input === "d" && req.prevPath)
-        setMode({ kind: "view", title: "diff", text: gitDiff(req.prevPath, req.path) });
-      else if (input === "e") void edit();
+      else if (input === "d" && req.prevPath) {
+        if (!openDiff(req.prevPath, req.path))
+          setMode({ kind: "view", title: "diff", text: gitDiff(req.prevPath, req.path) });
+      } else if (input === "e") void edit();
       else if (input === "c") setMode({ kind: "notes", lines: [] });
       else if (input === "a") onDone({ action: "approve" });
       else if (input === "q") onDone({ action: "quit" });
@@ -162,7 +165,7 @@ export function GatePanel({
         <>
           <Text>
             [v] view{"   "}
-            {req.prevPath ? `[d] diff vs v${prevRev}   ` : ""}[e] edit in $EDITOR
+            {req.prevPath ? `[d] diff vs v${prevRev}   ` : ""}[e] {editLabel()}
           </Text>
           <Text>
             [c] request changes{"   "}

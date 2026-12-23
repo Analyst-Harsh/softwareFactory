@@ -88,7 +88,7 @@ factory run "todo CLI in node"
    and `factory resume` later.
 5. **Merge:** you get a branch to review: `git diff main...factory/<id>`, then `git merge` it yourself.
 
-At every gate: `[v]` view, `[d]` diff, `[e]` edit, `[c]` request changes, `[a]` approve, `[q]` save & quit.
+At every gate: `[v]` view, `[d]` diff, `[e]` edit in VS Code (or your `$EDITOR`), `[c]` request changes, `[a]` approve, `[q]` save & quit.
 See the [guide](docs/GUIDE.md) for questions, gates, pause/resume and cleanup.
 
 **Tip:** agents work best with a `CLAUDE.md` describing your conventions (`claude /init` creates one).
@@ -193,7 +193,7 @@ Under the hood:
    5 Deliver     summary + branch name → user merges
    ────────────────────────────────────────────────────────────────────────
                              ▼ every event
-        .factory/runs/<id>/  state.json · events.jsonl · artifacts/
+        .factory/runs/<id>/  state.json · events.jsonl · errors.log · artifacts/
                              ▲
         `factory gui` = web page tailing events.jsonl over SSE
 ```

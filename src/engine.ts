@@ -1,6 +1,6 @@
 import { copyFileSync, existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   type AgentResult,
   blockedCommand,
@@ -12,6 +12,7 @@ import { releaseWorktree } from "./cleanup.js";
 import {
   type AgentPhaseT,
   blockedCommands,
+  DEFAULT_LOCKED_PATHS,
   type EgmPhaseT,
   type GatePhaseT,
   type ImplementPhaseT,
@@ -164,6 +165,9 @@ const emit = (ctx: Ctx, e: Omit<FactoryEvent, "ts" | "runId">) =>
   emitRaw(ctx.state, ctx.deps.io, e);
 const log = (ctx: Ctx, phase: string, message: string) =>
   emit(ctx, { type: "log", phase, data: { message } });
+/** Like log, but also written to the run's errors.log. */
+const logProblem = (ctx: Ctx, phase: string, message: string) =>
+  emit(ctx, { type: "log", phase, data: { message, problem: true } });
 const save = (ctx: Ctx) => st.saveState(ctx.state);
 
 function safePoint(ctx: Ctx): void {
@@ -280,6 +284,7 @@ async function execute(state: RunState, deps: EngineDeps): Promise<RunState> {
     st.saveState(state);
   };
   process.once("exit", onExit);
+  let phaseId: string | undefined; // so an error says at which step it happened
   try {
     const agents = loadAgents(state.repoRoot);
     const ctx: Ctx = {
@@ -291,6 +296,7 @@ async function execute(state: RunState, deps: EngineDeps): Promise<RunState> {
     while (state.phaseIndex < ctx.wf.phases.length) {
       safePoint(ctx);
       const phase = ctx.wf.phases[state.phaseIndex];
+      phaseId = phase.id;
       // egm phases announce themselves per review round in egmPhase
       if (phase.type !== "egm")
         emit(ctx, {
@@ -330,7 +336,11 @@ async function execute(state: RunState, deps: EngineDeps): Promise<RunState> {
     } else {
       state.status = "failed";
       st.saveState(state);
-      emitRaw(state, deps.io, { type: "error", data: { message } });
+      emitRaw(state, deps.io, {
+        type: "error",
+        phase: phaseId,
+        data: { message, detail: e instanceof Error ? e.stack : undefined },
+      });
     }
   } finally {
     process.off("exit", onExit);
@@ -470,13 +480,22 @@ async function elephant(
   prompt: string,
   resume?: string,
 ): Promise<PlanOutput> {
-  const r = await call<PlanOutput>(
-    ctx,
-    phase.id,
-    phase.elephant,
-    { prompt, schema: P.PLAN_SCHEMA, resume },
-    `${phase.id}:elephant`,
-  );
+  const ask = (o: { prompt: string; resume?: string }) =>
+    call<PlanOutput>(
+      ctx,
+      phase.id,
+      phase.elephant,
+      { ...o, schema: P.PLAN_SCHEMA },
+      `${phase.id}:elephant`,
+    );
+  let r = await ask({ prompt, resume });
+  const problems = r.ok && r.output ? P.planFormatProblems(r.output.body) : [];
+  if (problems.length && r.sessionId) {
+    // Asked once: a plan in the wrong shape is still usable, so it never blocks the run.
+    log(ctx, phase.id, `plan sent back for its format: ${problems.join("; ")}`);
+    const again = await ask({ prompt: P.planFormatPrompt(problems), resume: r.sessionId });
+    if (again.ok && again.output) r = again;
+  }
   if (!r.ok || !r.output)
     throw new Error(
       `${phase.elephant} failed in phase ${phase.id}: ${r.error ?? "no structured plan returned"}`,
@@ -652,7 +671,7 @@ async function install(ctx: Ctx, cwd: string, phase: string): Promise<void> {
   if (r.code === 0) ctx.needsInstall.delete(cwd);
   else {
     ctx.needsInstall.add(cwd);
-    log(ctx, phase, `install failed (\`${cmd}\`):\n${truncateTail(r.out, 2000)}`);
+    logProblem(ctx, phase, `install failed (\`${cmd}\`):\n${truncateTail(r.out, 2000)}`);
   }
 }
 
@@ -662,7 +681,7 @@ async function taskCheck(ctx: Ctx, task: Task, cwd: string, phase: string): Prom
   const r = await runCmd(task.check, cwd);
   if (r.code === 127) {
     // Command not found: the builder can't fix that, so ask now instead of spending retries on it.
-    log(ctx, phase, `check for ${task.id} can't run (\`${task.check}\`): command not found`);
+    logProblem(ctx, phase, `check for ${task.id} can't run (\`${task.check}\`): command not found`);
     const skip = await ctx.deps.io.confirm(
       `Task ${task.id}: its check \`${task.check}\` can't run (command not found):\n${truncateTail(r.out)}\nSkip the check and continue?`,
     );
@@ -695,6 +714,24 @@ function inFiles(file: string, files: string[]): boolean {
   });
 }
 
+/**
+ * Builders can't edit locked tests, so a wrong test would fail their check forever. If a failure names
+ * test files, ask the user whether the test builder may look at them; returns those files on yes.
+ */
+// ponytail: matched by file name, so same-named files elsewhere are offered too; the user sees the list
+async function offerTestFix(ctx: Ctx, cwd: string, failure: string): Promise<string[]> {
+  const files = git
+    .git(["ls-files", "--cached", "--others", "--exclude-standard"], cwd)
+    .split("\n")
+    .filter((f) => isLockedPath(f, ctx.wf.lockedPaths) && isLockedPath(f, DEFAULT_LOCKED_PATHS))
+    .filter((f) => failure.includes(basename(f)));
+  if (!files.length) return [];
+  const ok = await ctx.deps.io.confirm(
+    `This still fails, and the output names tests that builders may not edit: ${files.join(", ")}.\n${truncateTail(failure, 1500)}\nLet the test builder check whether the test itself is wrong?`,
+  );
+  return ok ? files : [];
+}
+
 async function runTask(
   ctx: Ctx,
   phase: ImplementPhaseT,
@@ -724,11 +761,13 @@ async function runTask(
     { prompt: card, cwd, lockedPaths },
     `task:${task.id}`,
   );
+  let offered = false;
+  let testFixes: string[] = []; // locked tests the user let the test builder correct
   for (let attempt = 0; ; attempt++) {
     const reasons: string[] = [];
     if (!res.ok) reasons.push(`agent error: ${res.error ?? "unknown"}`);
     if (!isTest) {
-      const reverted = revertLocked(ctx, cwd, before, files);
+      const reverted = revertLocked(ctx, cwd, before, [...files, ...testFixes]);
       if (reverted.length)
         reasons.push(
           `You modified locked test files (now reverted): ${reverted.join(", ")}. Do not edit tests; if a test seems wrong, say so in your final text.`,
@@ -739,6 +778,16 @@ async function runTask(
     if (refused) reasons.push(refused);
     if (!reasons.length) break;
     const reason = reasons.join("\n\n");
+    if (attempt >= phase.maxRetries && !isTest && !offered) {
+      offered = true;
+      testFixes = await offerTestFix(ctx, cwd, reason);
+      if (testFixes.length) {
+        logProblem(ctx, phase.id, `${task.id}: sent to ${phase.testBuilder}:\n${reason}`);
+        const prompt = P.testFixPrompt(testFixes, truncateTail(reason));
+        await call(ctx, phase.id, phase.testBuilder, { prompt, cwd, lockedPaths: [] });
+        continue; // check again
+      }
+    }
     if (attempt >= phase.maxRetries) {
       emit(ctx, {
         type: "task",
@@ -849,8 +898,9 @@ async function runWave(
 
 /** The task that listed this file (latest task wins); undefined → the default fixer handles it. */
 export function ownerOf(file: string | undefined, tasks: Task[]): Task | undefined {
-  if (!file) return undefined;
-  return [...tasks].reverse().find((t) => inFiles(file, t.files));
+  const path = file?.replace(/(:\d+(-\d+)?)+$/, ""); // reviewers write src/a.ts:48
+  if (!path) return undefined;
+  return [...tasks].reverse().find((t) => inFiles(path, t.files));
 }
 
 async function fix(
@@ -884,8 +934,8 @@ async function fix(
     }
     const refused = tryCommit(wt, message);
     if (!refused) break;
+    logProblem(ctx, phase.id, `${message}: ${refused}`);
     if (attempt >= phase.maxRetries) throw new Paused(`${message}: ${refused}`);
-    log(ctx, phase.id, refused);
     const retry = { ...o, prompt: P.retryPrompt(refused, unlocked), resume: res.sessionId };
     res = await call(ctx, phase.id, agent, retry, sessionKey);
   }
@@ -908,7 +958,10 @@ async function finalCommands(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
       log(ctx, phase.id, "tests fail, but the baseline was already failing — not auto-fixing");
       continue;
     }
+    const failed = () =>
+      logProblem(ctx, phase.id, `final ${name} fail (\`${cmd}\`):\n${truncateTail(r.out)}`);
     for (let i = 0; r.code !== 0 && i < phase.maxRetries; i++) {
+      failed();
       safePoint(ctx);
       await fix(
         ctx,
@@ -919,7 +972,17 @@ async function finalCommands(ctx: Ctx, phase: ImplementPhaseT): Promise<void> {
       );
       r = await runCmd(cmd, wt);
     }
-    log(ctx, phase.id, `final ${name} ${r.code === 0 ? "pass" : "fail"}`);
+    if (r.code !== 0) {
+      const tests = await offerTestFix(ctx, wt, r.out);
+      if (tests.length) {
+        failed();
+        const prompt = P.testFixPrompt(tests, truncateTail(r.out));
+        await fix(ctx, phase, phase.testBuilder, prompt, `factory: fix tests for ${name}`);
+        r = await runCmd(cmd, wt);
+      }
+    }
+    if (r.code === 0) log(ctx, phase.id, `final ${name} pass`);
+    else failed();
     if (
       r.code !== 0 &&
       !(await ctx.deps.io.confirm(

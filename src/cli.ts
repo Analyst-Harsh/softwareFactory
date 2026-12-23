@@ -19,7 +19,7 @@ import {
 } from "./config.js";
 import { resumeRun, startRun } from "./engine.js";
 import { repoRootOf } from "./git.js";
-import { listRuns, loadState, readEvents } from "./state.js";
+import { errorLogPath, listRuns, loadState, readEvents } from "./state.js";
 import type { HumanIO, RunState } from "./types.js";
 import { createIO, type IOMode, startGui } from "./ui/index.js";
 import {
@@ -91,6 +91,7 @@ function summary(s: RunState): void {
     console.log(chalk.yellow("  ⚠ edits outside their task (review these):"));
     for (const [id, files] of outside) console.log(chalk.yellow(`    ${id}: ${files.join(", ")}`));
   }
+  if (existsSync(errorLogPath(s))) console.log(chalk.dim(`  errors:   ${errorLogPath(s)}`));
   if (s.status === "paused") console.log(chalk.dim(`  continue with: factory resume ${s.id}`));
   if (s.status === "failed") process.exitCode = 1;
 }

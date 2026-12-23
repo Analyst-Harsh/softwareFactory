@@ -55,8 +55,9 @@ files. Do not create tasks for things the engine does itself (running lint/tests
 
 ## Plan document
 - `summary`: 5-10 lines - approach, number of tasks, key risks, anything declined. Builders receive this.
-- `body`: markdown - Approach, Architecture/changes recap, Task overview table (id, title, agent, deps),
-  Test strategy, Risks, Declined findings.
+- `body`: markdown in the fixed format given in your prompt: same headings, same order, one Mermaid diagram.
+  The factory checks the format. The user decides from this text, so everything before "Technical details"
+  must be clear to someone who has not read the code. Put precision in the task cards, not there.
 - `tasks`: the task cards as above.
 - `declined`: reviewer findings you deliberately did not apply.
 - `commands`: always. For an existing repo, what its CI and manifests actually run (check CI config first); for a new

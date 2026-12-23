@@ -5,6 +5,7 @@ for a tour of the code, see [WALKTHROUGH.md](WALKTHROUGH.md).
 
 - [Where you step in](#where-you-step-in)
 - [Pause and resume](#pause-and-resume)
+- [When something goes wrong](#when-something-goes-wrong)
 - [Cleaning up](#cleaning-up)
 - [Configuration](#configuration)
 - [Guardrails](#guardrails)
@@ -22,11 +23,16 @@ and a clickable path to the artifact:
 | Key | Action |
 |---|---|
 | `v` | View the document (rendered markdown, scrollable) |
-| `d` | Diff against the previous revision |
-| `e` | Edit in `$EDITOR`. At the plan gate, approving an edited plan sends it back to the planner, which regenerates the tasks (and their checks), gets reviewed again and returns to the gate (`d` diffs against your edit). At other gates the edited file is approved as-is |
+| `d` | Diff against the previous revision, side by side in VS Code if that is your editor |
+| `e` | Edit in `$VISUAL`/`$EDITOR` if set, else VS Code, else `vi`. In VS Code, save and **close the tab** to return to the gate. At the plan gate, approving an edited plan sends it back to the planner, which regenerates the tasks (and their checks), gets reviewed again and returns to the gate (`d` diffs against your edit). At other gates the edited file is approved as-is |
 | `c` | Request changes: your notes go back to the **same** agent session, and a new revision comes back to the gate |
 | `a` | Approve |
 | `q` | Save and quit. `factory resume` returns to this exact gate |
+
+**Plans always look the same:** In short, How it fits together (a diagram), What changes, Decisions for you, Steps,
+Risks, Not included, Technical details. Only the last section is technical. The factory checks this and sends a
+plan back to the planner once if a section or the diagram is missing. Diagrams are Mermaid: in VS Code open the
+preview (`Cmd+Shift+V` / `Ctrl+Shift+V`) with a Mermaid extension installed.
 
 Every revision is kept (`plan.v1.md`, `plan.v2.md`, …) in `.factory/runs/<id>/artifacts/`.
 
@@ -42,6 +48,12 @@ State lives in `.factory/runs/<id>/state.json`, written atomically. On `factory 
 from the saved phase. If it was mid-build, the worktree resets to the last task commit and that task runs
 again. Planner and clarify sessions resume their SDK conversation, so context is not lost. Hitting the
 run budget also pauses the run cleanly.
+
+## When something goes wrong
+
+`.factory/runs/<id>/errors.log` lists every problem of a run in order: the time, the phase, the task, the agent and
+the full reason, including the output of a failed check, install, commit or final command. It also keeps problems
+that a retry fixed. The end of a run prints its path. `events.jsonl` beside it has everything else that happened.
 
 ## Cleaning up
 
@@ -232,6 +244,10 @@ Unknown agent names fail fast when the workflow loads.
   review finding goes to the fixer (or the owning task's builder), up to `maxRetries` times. After
   that, you decide. A commit your repo's git hooks refuse is retried the same way, then pauses the run;
   the factory never skips hooks.
+- **A wrong test:** builders can't edit tests, so a mistake in one would block them. If a builder is out of retries
+  and the failure names a test file, the factory asks whether the test builder may check it. Say yes only if the
+  message points at the test itself. The test builder is told never to weaken a test, and its change is listed
+  under "edits outside their task".
 - **Sandbox:** Bash runs sandboxed, with network limited to package registries. Outside the worktree it may
   also write uv's cache (`~/.cache/uv`), which every `uv` command needs. It **fails closed**: on a
   machine without sandbox support (native Windows, WSL1, Linux without `bubblewrap` and `socat`) agent calls

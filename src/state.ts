@@ -86,10 +86,30 @@ export function listRuns(repoRoot: string): RunState[] {
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
+/** An event as an errors.log entry (when, which step and task, who, why), or undefined if it is not a problem. */
+export function errorEntry(ev: FactoryEvent): string | undefined {
+  const d = (ev.data ?? {}) as Record<string, string | number | boolean | undefined>;
+  let what: string;
+  if (ev.type === "error") what = "run failed";
+  else if (ev.type === "agent_end" && d.ok === false) what = "agent call failed";
+  else if (ev.type === "review" && d.verdict === "error") what = "reviewer failed";
+  else if (ev.type === "log" && d.problem) what = "problem";
+  else if (ev.type === "task" && d.status === "retry") what = `task retry ${d.attempt}`;
+  else if (ev.type === "task" && d.status === "failed") what = "task failed";
+  else return undefined;
+  const where = [ev.phase && `phase ${ev.phase}`, d.taskId && `task ${d.taskId}`, ev.agent];
+  const why = [d.message ?? d.reason ?? d.error, d.detail].filter(Boolean).join("\n");
+  return `=== ${[ev.ts, what, ...where].filter(Boolean).join(" · ")}\n${why}\n\n`;
+}
+
+export const errorLogPath = (s: RunState) => join(runDir(s.repoRoot, s.id), "errors.log");
+
 export function appendEvent(state: RunState, ev: FactoryEvent): void {
   const dir = runDir(state.repoRoot, state.id);
   mkdirSync(dir, { recursive: true });
   appendFileSync(join(dir, "events.jsonl"), `${JSON.stringify(ev)}\n`);
+  const problem = errorEntry(ev);
+  if (problem) appendFileSync(errorLogPath(state), problem);
 }
 
 export function newRunId(): string {

@@ -5,7 +5,9 @@ import ora, { type Ora } from "ora";
 import type { FactoryEvent, GateDecision, GateRequest, HumanIO, Question } from "../types.js";
 import {
   diffSnapshot,
+  editLabel,
   gitDiff,
+  openDiff,
   readOr,
   reconcileNotes,
   renderMarkdown,
@@ -95,12 +97,13 @@ export class PlainIO implements HumanIO {
     console.log(`Summary: ${req.summary}`);
     for (const d of req.details ?? []) console.log(d);
     console.log(`File: ${req.path}`);
-    const menu = `[v] view  ${req.prevPath ? "[d] diff  " : ""}[e] edit  [c] changes  [a] approve  [q] save & quit: `;
+    const menu = `[v] view  ${req.prevPath ? "[d] diff  " : ""}[e] ${editLabel()}  [c] changes  [a] approve  [q] save & quit: `;
     for (;;) {
       const a = (await this.prompt(menu)).toLowerCase();
       if (a === "v") console.log(renderMarkdown(req.path));
-      else if (a === "d" && req.prevPath) console.log(gitDiff(req.prevPath, req.path));
-      else if (a === "a") return { action: "approve" };
+      else if (a === "d" && req.prevPath) {
+        if (!openDiff(req.prevPath, req.path)) console.log(gitDiff(req.prevPath, req.path));
+      } else if (a === "a") return { action: "approve" };
       else if (a === "q") return { action: "quit" };
       else if (a === "c") {
         console.log(chalk.dim("notes (empty line to finish):"));

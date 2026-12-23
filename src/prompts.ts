@@ -92,7 +92,7 @@ function context(state: RunState, inputs: string[] = []): string {
 const DOC_OUTPUT = `Return structured output: "summary" (5-10 short lines for the approval screen) and "body" (the complete markdown document). Do not write the document to disk yourself.`;
 
 const VERDICT_OUTPUT = `Return structured output: "verdict" ("pass" or "changes") and "findings" [{severity, issue, file?, fix?}].
-Severity: P0 = broken/unsafe, P1 = must fix before shipping, P2 = should fix, P3 = nit. Only P0/P1 block, so be precise: no P0/P1 for style or taste.`;
+Severity: P0 = broken/unsafe, P1 = must fix before shipping, P2 = should fix, P3 = nit. Only P0/P1 block, so be precise: no P0/P1 for style or taste. "file" is one repo-relative path and nothing else; put line numbers in "issue".`;
 
 const findingLines = (fs: (Finding & { agent?: string })[]) =>
   fs
@@ -114,7 +114,44 @@ export function revisePrompt(notes: string): string {
 
 // ---------- Elephant-Goldfish ----------
 
+/** Every plan has these headings, in this order, so the user always finds things in the same place. */
+export const PLAN_SECTIONS = [
+  "In short",
+  "How it fits together",
+  "What changes",
+  "Decisions for you",
+  "Steps",
+  "Risks",
+  "Not included",
+  "Technical details",
+];
+
+/** What a plan's markdown lacks against the fixed format; [] if it follows it. */
+export function planFormatProblems(body: string): string[] {
+  const at = PLAN_SECTIONS.map((s) => body.search(new RegExp(`^## ${s}\\s*$`, "im")));
+  const problems = PLAN_SECTIONS.filter((_, i) => at[i] < 0).map((s) => `missing section "${s}"`);
+  if (!problems.length && at.some((pos, i) => i > 0 && pos < at[i - 1]))
+    problems.push("sections are out of order");
+  if (!/^```mermaid\s*$/m.test(body)) problems.push("no ```mermaid architecture diagram");
+  return problems;
+}
+
+export function planFormatPrompt(problems: string[]): string {
+  return `The plan does not follow the fixed format:\n${problems.map((p) => `- ${p}`).join("\n")}\n\nReturn the full plan again in that format. Keep its content, tasks and commands unchanged.\n${PLAN_OUTPUT}`;
+}
+
+const PLAN_FORMAT = `The user reads "body" to decide whether to approve, and may not know this code. Use exactly these "## " headings, in this order. Everything before "Technical details" is in plain English: short sentences, everyday words, no function names, and any needed technical term explained in a few words. Write "None." in a section with nothing to say.
+## In short — what we are building and why, in 3-5 sentences.
+## How it fits together — one \`\`\`mermaid flowchart of the parts involved, at most about 10 boxes, with "NEW" or "CHANGED" in the label of each part this plan touches. Quote every label, e.g. A["Order form - NEW"]. Then 1-3 sentences explaining it.
+## What changes — a table: file, new / changed / deleted, what it does in one plain sentence.
+## Decisions for you — choices the user should confirm, each with your recommendation and why. The plan assumes your recommendation.
+## Steps — a table: task id, what it does in plain words, how it is checked.
+## Risks — what could go wrong, how the user would notice, and what the plan does about it.
+## Not included — what is deliberately left out.
+## Technical details — approach, signatures, test strategy, agents and deps per task, declined findings. For the reviewers.`;
+
 const PLAN_OUTPUT = `Return structured output: "summary" (5-10 lines), "body" (full plan markdown), "tasks" (ordered build tasks: id, title, agent, deps, files, description, interfaces?, check?, acceptance[]; the scaffold task first; acceptance tests by the test builder before the code that satisfies them), "declined" (review findings you deliberately did not apply, each with a reason; [] if none) and "commands" (install/build/lint/test: for an existing repo what its CI and manifests actually run, checking CI config first; for a new project what the scaffold will set up; omit a key the project has no step for).
+${PLAN_FORMAT}
 Give each task a "check": one cheap shell command scoped to that task's files or package, which the factory runs after the task (e.g. \`pnpm --filter api build\`, \`eslint src/auth/*.ts\`, \`go build ./auth/...\`, \`pytest tests/test_auth.py\`). A test-builder task's check must not depend on code from later tasks: it may compile or collect the tests (e.g. \`tsc --noEmit -p test\`, \`pytest --collect-only tests/test_auth.py\`) but must not require them to pass. The "commands" run once at the end of the build; in big repos and monorepos choose ones that stay scoped and affordable (affected packages, not the whole world).`;
 
 export function planPrompt(state: RunState, inputs: string[], pinned: Commands = {}): string {
@@ -169,6 +206,10 @@ export function taskCard(
 export function retryPrompt(failure: string, isTestBuilder = false, taskId?: string): string {
   const task = taskId ? `Task "id": "${taskId}"\n\n` : "";
   return `${task}Your change did not pass the factory checks:\n\n${failure}\n\nFix it.${isTestBuilder ? "" : " Do not modify locked test paths."}`;
+}
+
+export function testFixPrompt(files: string[], failure: string): string {
+  return `A builder cannot pass its check, and it may not edit tests. Decide whether the test itself is wrong:\n\n${failure}\n\nYou may change only: ${files.join(", ")}.\n- Fix a test only for its own mistake, e.g. a type or lint error, a wrong import or path, or an expectation that contradicts the requirement.\n- Do not weaken, skip or delete a test, and do not silence a rule, to get a pass.\n- If the code is wrong and the test is right, change nothing and say so in your final text.`;
 }
 
 export function commandFixPrompt(name: string, cmd: string, output: string): string {

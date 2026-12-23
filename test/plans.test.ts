@@ -1,0 +1,60 @@
+import { describe, expect, it } from "vitest";
+import { PLAN_SECTIONS, planFormatProblems } from "../src/prompts.js";
+import { errorEntry } from "../src/state.js";
+import type { FactoryEvent } from "../src/types.js";
+import { editorCommand } from "../src/ui/files.js";
+
+const good = `${PLAN_SECTIONS.map((s) => `## ${s}\ntext`).join("\n\n")}\n\n\`\`\`mermaid\nflowchart LR\n\`\`\`\n`;
+
+describe("plan format", () => {
+  it("accepts every section in order with a diagram", () => {
+    expect(planFormatProblems(good)).toEqual([]);
+  });
+
+  it("names what is missing or out of order", () => {
+    expect(planFormatProblems(good.replace("## Risks\n", ""))).toEqual(['missing section "Risks"']);
+    expect(planFormatProblems(good.replace("```mermaid", "```"))[0]).toContain("diagram");
+    const swapped = good.replace("## Steps", "## X").replace("## Risks", "## Steps");
+    expect(planFormatProblems(swapped.replace("## X", "## Risks"))).toEqual([
+      "sections are out of order",
+    ]);
+  });
+});
+
+describe("editorCommand", () => {
+  it("prefers the user's editor, then VS Code, then vi", () => {
+    expect(editorCommand({ VISUAL: "nano", EDITOR: "vim" }, true)).toBe("nano");
+    expect(editorCommand({ EDITOR: "vim" }, true)).toBe("vim");
+    expect(editorCommand({}, true)).toBe("code --wait");
+    expect(editorCommand({}, false)).toBe("vi");
+  });
+});
+
+describe("errorEntry", () => {
+  const ev = (e: Partial<FactoryEvent>): FactoryEvent =>
+    ({ ts: "2026-01-01T00:00:00Z", runId: "r", phase: "build", ...e }) as FactoryEvent;
+
+  it("says when, at which step and task, who and why", () => {
+    const text = errorEntry(
+      ev({
+        type: "task",
+        agent: "b",
+        data: { taskId: "T2", status: "retry", attempt: 1, reason: "BOOM" },
+      }),
+    );
+    for (const part of ["2026-01-01T00:00:00Z", "phase build", "task T2", "b", "retry", "BOOM"])
+      expect(text).toContain(part);
+  });
+
+  it("keeps the details of a failed agent call and ignores normal events", () => {
+    const failed = ev({
+      type: "agent_end",
+      agent: "b",
+      data: { ok: false, error: "E", detail: "D" },
+    });
+    expect(errorEntry(failed)).toMatch(/E\nD/);
+    expect(errorEntry(ev({ type: "agent_end", data: { ok: true } }))).toBeUndefined();
+    expect(errorEntry(ev({ type: "log", data: { message: "fine" } }))).toBeUndefined();
+    expect(errorEntry(ev({ type: "task", data: { status: "done" } }))).toBeUndefined();
+  });
+});

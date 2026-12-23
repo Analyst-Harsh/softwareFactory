@@ -335,6 +335,7 @@ export const runAgent: RunAgent = async <T = unknown>(
       costUsd: result.costUsd,
       tokens: result.tokens ?? ZERO_TOKENS,
       error: result.error,
+      ...(!result.ok && result.text && { detail: cut(result.text, 4000) }), // for errors.log
     });
   } catch {}
   return result;

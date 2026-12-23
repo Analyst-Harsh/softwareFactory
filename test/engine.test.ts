@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentResult, RunAgent, RunAgentOptions } from "../src/agent.js";
 import { ownerOf, resumeRun, startRun, topoSort } from "../src/engine.js";
+import { PLAN_SECTIONS } from "../src/prompts.js";
 import { loadState, readArtifact, saveState } from "../src/state.js";
 import type {
   FactoryEvent,
@@ -97,6 +98,8 @@ const TASKS: Task[] = [
   },
 ];
 
+const PLAN_SKELETON = `${PLAN_SECTIONS.map((s) => `## ${s}`).join("\n")}\n\`\`\`mermaid\n\`\`\``;
+
 const tmps: string[] = [];
 afterEach(() => {
   for (const d of tmps.splice(0)) rmSync(d, { recursive: true, force: true });
@@ -174,9 +177,18 @@ function fakeAgent(overrides: Record<string, Handler> = {}) {
     calls.push({ ...o, n });
     o.emit({ type: "agent_start", phase: o.phase, agent: name });
     const r = (overrides[name] ?? defaults[name])?.(o, n) ?? {};
+    const out = r.output as PlanOutput | undefined;
+    if (name === "planner" && out?.body && !fake.rawPlans)
+      r.output = { ...out, body: `${out.body}\n${PLAN_SKELETON}` };
     return { ok: true, text: "done", costUsd: 0.01, sessionId: `sess-${name}-${n}`, ...r };
   }) as RunAgent;
-  return { runAgent, calls, of: (name: string) => calls.filter((c) => c.agent.name === name) };
+  const fake = {
+    runAgent,
+    calls,
+    of: (name: string) => calls.filter((c) => c.agent.name === name),
+    rawPlans: false, // true = plans are passed on without the fixed sections
+  };
+  return fake;
 }
 
 function fakeIO(
@@ -482,6 +494,10 @@ describe("engine", () => {
     const tasks = [t("backend-builder", ["src/"]), t("uiux-builder", ["src/ui/Button.tsx"])];
     expect(ownerOf("src/ui/Button.tsx", tasks)?.agent).toBe("uiux-builder");
     expect(ownerOf("./src/api.ts", tasks)?.agent).toBe("backend-builder");
+    const exact = [{ ...TASKS[1], files: ["a/b.ts"] }];
+    expect(ownerOf("a/b.ts:48", exact)).toBe(exact[0]); // reviewers add line numbers
+    expect(ownerOf("a/b.ts:48:7", exact)).toBe(exact[0]);
+    expect(ownerOf("a/b.ts:12-20", exact)).toBe(exact[0]);
     expect(ownerOf("docs/x.md", tasks)).toBeUndefined();
     expect(ownerOf(undefined, tasks)).toBeUndefined();
   });
@@ -1127,6 +1143,111 @@ describe("engine: per-task checks and final commands", () => {
     expect(fixes).toHaveLength(2);
   });
 
+  /** t2's check fails while the locked test holds WRONG; only the test builder may fix it. */
+  const wrongTest = (fixes: boolean, check = true) =>
+    fakeAgent({
+      planner: plannerOf(
+        withChecks(
+          check
+            ? {
+                t2: "! grep -q WRONG test/app.test.js || { echo HIT-$((1+1)) app.test.js; exit 1; }",
+              }
+            : {},
+        ),
+      ),
+      "test-builder": (o) =>
+        write(
+          o.cwd,
+          "test/app.test.js",
+          fixes && o.prompt.includes("HIT-2") ? "// ok\n" : "// WRONG\n",
+        ) as undefined,
+    });
+
+  it("a builder blocked by a wrong locked test: the test builder fixes it if the user agrees", async () => {
+    const repo = makeRepo();
+    const fake = wrongTest(true);
+    const asked: string[] = [];
+    const { io } = fakeIO();
+    io.confirm = async (m) => (asked.push(m), true);
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fake.runAgent, io },
+    );
+    expect(s.status).toBe("done");
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toContain("test/app.test.js");
+    expect(fake.of("test-builder")).toHaveLength(2);
+    expect(fake.of("test-builder")[1].prompt).toContain("Do not weaken");
+    expect(sh(repo, "show", `${s.branch}:test/app.test.js`)).toBe("// ok");
+  });
+
+  it("the test builder is offered once, and never without the user's yes", async () => {
+    for (const confirm of [true, false]) {
+      const fake = wrongTest(false);
+      const { io } = fakeIO();
+      const asked: string[] = [];
+      io.confirm = async (m) => (asked.push(m), confirm && asked.length === 1);
+      const s = await startRun(
+        { cwd: makeRepo(), requirement: "x", workflow: "build" },
+        { runAgent: fake.runAgent, io },
+      );
+      expect(s.status).toBe("paused");
+      expect(asked).toHaveLength(2); // the offer, then keep or pause
+      expect(fake.of("test-builder")).toHaveLength(confirm ? 2 : 1);
+    }
+  });
+
+  it("a final command blocked by a wrong locked test gets the same offer", async () => {
+    const repo = makeRepo();
+    setConfig(
+      repo,
+      'commands: { test: "! grep -q WRONG test/app.test.js || { echo HIT-$((1+1)) app.test.js; exit 1; }" }\n',
+    );
+    const fake = wrongTest(true, false);
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fake.runAgent, io: fakeIO().io },
+    );
+    expect(s.status).toBe("done");
+    expect(sh(repo, "show", `${s.branch}:test/app.test.js`)).toBe("// ok");
+  });
+
+  it("errors.log says which step failed and keeps the failing command's output", async () => {
+    const repo = makeRepo();
+    setConfig(repo, 'commands: { build: "echo BUILD-OUT; false", test: "true" }\n');
+    const errorsOf = (id: string) =>
+      readFileSync(join(repo, ".factory", "runs", id, "errors.log"), "utf8");
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fakeAgent().runAgent, io: fakeIO({ confirm: false }).io },
+    );
+    expect(errorsOf(s.id)).toMatch(/phase build.*final build.*BUILD-OUT/s);
+
+    const crash = fakeAgent({ planner: () => ({ ok: false, error: "PLANNER-DOWN" }) });
+    const f = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: crash.runAgent, io: fakeIO().io },
+    );
+    expect(f.status).toBe("failed");
+    expect(errorsOf(f.id)).toMatch(/phase plan.*PLANNER-DOWN/s);
+  });
+
+  it("a plan that misses the fixed format goes back to the planner once", async () => {
+    const repo = makeRepo();
+    const fake = fakeAgent({
+      planner: () => ({ output: { summary: "s", body: "no format", tasks: TASKS, declined: [] } }),
+    });
+    fake.rawPlans = true;
+    const s = await startRun(
+      { cwd: repo, requirement: "x", workflow: "build" },
+      { runAgent: fake.runAgent, io: fakeIO().io },
+    );
+    expect(s.status).toBe("done"); // never blocks the run
+    expect(fake.of("planner")).toHaveLength(2);
+    expect(fake.of("planner")[1].prompt).toContain('missing section "In short"');
+    expect(fake.of("planner")[1].resume).toBe("sess-planner-1");
+  });
+
   it("AC-13: a failing baseline test is not auto-fixed", async () => {
     const repo = makeRepo();
     setConfig(repo, 'commands: { build: "true", test: "false" }\n');
@@ -1257,7 +1378,7 @@ describe("edit at gate", () => {
     expect(fake.of("reviewer-a")).toHaveLength(2);
     expect(s.artifacts["plan.md"]).toBe(2);
     expect(s.artifacts["tasks.json"]).toBe(2);
-    expect(readArtifact(s, "plan.md")).toBe("REGEN-BODY");
+    expect(readArtifact(s, "plan.md")).toMatch(/^REGEN-BODY\n/);
     const tasks = JSON.parse(readArtifact(s, "tasks.json") ?? "[]") as Task[];
     expect(tasks.map((t) => t.id)).toEqual(["r1"]);
     expect(gates).toHaveLength(2);
